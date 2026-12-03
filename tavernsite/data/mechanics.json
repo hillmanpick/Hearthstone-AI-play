@@ -1,0 +1,59 @@
+{
+  "build": 258741,
+  "source": "https://raw.githubusercontent.com/HearthSim/hs-data/258741/Strings/enUS/GLOBAL.txt",
+  "sha256": "4d0e92a7b494405aed2186a612731f9c007b7e1e01fb8e47cc6e2f94ac0226c3",
+  "keywords": {
+    "BACON_RESILIENT": {
+      "name": "Resilient",
+      "text": "Takes half damage when attacked."
+    },
+    "BACON_MISSION": {
+      "name": "Mission",
+      "text": "Complete for a one-time reward."
+    },
+    "TAUNT": {
+      "name": "Taunt",
+      "text": "Enemies must attack this minion."
+    },
+    "DIVINE_SHIELD": {
+      "name": "Divine Shield",
+      "text": "The first time this takes damage, ignore it."
+    },
+    "REBORN": {
+      "name": "Reborn",
+      "text": "Resurrects with 1 Health the first time it dies."
+    },
+    "WINDFURY": {
+      "name": "Windfury",
+      "text": "Can attack twice each turn."
+    },
+    "VENOMOUS": {
+      "name": "Venomous",
+      "text": "Destroy the first minion this deals damage to each combat."
+    },
+    "POISONOUS": {
+      "name": "Poisonous",
+      "text": "Destroy any minion damaged by this."
+    },
+    "BATTLECRY": {
+      "name": "Battlecry",
+      "text": "Does something when you play it from your hand."
+    },
+    "DEATHRATTLE": {
+      "name": "Deathrattle",
+      "text": "Does something when it dies."
+    },
+    "BACON_RALLY": {
+      "name": "Rally",
+      "text": "Does something whenever it attacks."
+    },
+    "BACON_ACTIVATE": {
+      "name": "Activate (X)",
+      "text": "Once per turn, click to spend X Gold for an effect."
+    },
+    "BACON_BONUS_KEYWORDS": {
+      "name": "Bonus Keywords",
+      "text": "Taunt, Divine Shield, Reborn, Venomous, Windfury, Resilient"
+    }
+  }
+}

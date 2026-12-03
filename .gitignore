@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+*.spec.bak
+*.log
+db.sqlite3
+.env
+connection.json
+session.json
+live-decisions.jsonl
+desktop-startup.jsonl
+desktop-stacks.txt
+combat-history/

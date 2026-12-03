@@ -1,0 +1,109 @@
+{% load static %}
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>酒馆战棋 · Agent 控制台</title>
+  <link rel="stylesheet" href="{% static 'tavern.css' %}">
+  <script defer src="{% static 'lucide.min.js' %}"></script>
+  <script defer src="{% static 'tavern.js' %}"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="shell top-inner">
+      <a class="brand" href="/" aria-label="酒馆战棋控制台">
+        <span class="brand-mark"><i data-lucide="swords"></i></span>
+        <span>酒馆战棋 <small>AGENT</small></span>
+      </a>
+      <div class="connection"><span id="server-dot" class="dot"></span><span id="server-status">连接中</span></div>
+    </div>
+  </header>
+  <main class="shell">
+    <div class="heading">
+      <div><h1>对局控制台</h1><p id="match-state" class="match-state">尚未开局</p></div>
+      <div class="actions">
+        <button class="button" id="pause" type="button" disabled><i id="pause-icon" data-lucide="pause"></i><span id="pause-text">暂停</span></button>
+        <button class="button" id="start" type="button"><i data-lucide="flask-conical"></i>开模拟局</button>
+        <button class="button primary" id="live-start" type="button" title="将炉石客户端截图发送给已配置的中转站"><i data-lucide="gamepad-2"></i>实机打一局</button>
+        <button class="button" id="live-stop" type="button" hidden><i data-lucide="square"></i>停止实机</button>
+      </div>
+    </div>
+    <div id="banner" class="banner" role="alert" hidden></div>
+    <div id="live-status" class="live-status" role="status" hidden></div>
+    <div class="layout">
+      <div class="match">
+        <dl class="stats">
+          <div><dt><i data-lucide="hourglass"></i>回合</dt><dd id="turn">—</dd></div>
+          <div><dt><i data-lucide="coins"></i>金币</dt><dd id="gold">—</dd></div>
+          <div><dt><i data-lucide="heart"></i>生命 / 护甲</dt><dd id="health">—</dd></div>
+          <div><dt><i data-lucide="store"></i>酒馆等级</dt><dd id="tier">—</dd></div>
+          <div><dt><i data-lucide="users"></i>存活</dt><dd id="alive">—</dd></div>
+        </dl>
+        <section class="battlefield" aria-label="模拟对局">
+          <div class="zone">
+            <div class="zone-title"><i data-lucide="store"></i><h2 id="shop-label">酒馆</h2><span id="shop-count"></span></div>
+            <div class="card-row" id="shop"></div>
+          </div>
+          <div class="table-divider"><i data-lucide="swords"></i></div>
+          <div class="zone">
+            <div class="zone-title"><i data-lucide="shield"></i><h2>我方阵容</h2><span id="board-count">0 / 7</span></div>
+            <div class="card-row" id="board"></div>
+          </div>
+          <div class="hand-strip">
+            <span><i data-lucide="layers"></i>手牌 <span id="hand-count">0</span></span>
+            <ul id="hand"></ul>
+          </div>
+        </section>
+        <section class="feed" aria-labelledby="log-title">
+          <div class="section-title"><h2 id="log-title"><i data-lucide="list"></i>决策记录</h2><span id="event-count"></span></div>
+          <ol id="events"></ol>
+        </section>
+      </div>
+      <aside class="sidebar">
+        <section aria-labelledby="task-title">
+          <div class="section-title"><h2 id="task-title"><i data-lucide="target"></i>任务</h2></div>
+          <label class="field" for="goal"><span>长期目标</span><select id="goal">
+            <option>常规</option><option>保血</option><option>升本</option>
+          </select></label>
+          <div class="temporary-heading"><span>临时指令</span><button id="clear" type="button" class="icon-button" hidden title="取消临时指令" aria-label="取消临时指令"><i data-lucide="x"></i></button></div>
+          <div class="task-buttons">
+            <button id="defend" class="button" type="button" disabled><i data-lucide="shield"></i>本回合保血</button>
+            <button id="upgrade" class="button" type="button" disabled><i data-lucide="arrow-up"></i>本回合升本</button>
+          </div>
+          <p class="task-status" id="temporary" aria-live="polite"></p>
+          <div class="playback">
+            <label class="toggle-label"><input id="repeat" type="checkbox">连续开局</label>
+            <label class="speed-label" for="delay">每步间隔<select id="delay">
+              <option value="150">150 ms</option><option value="450">450 ms</option>
+              <option value="1000">1 秒</option><option value="2500">2.5 秒</option>
+            </select></label>
+          </div>
+        </section>
+        <section aria-labelledby="api-title">
+          <div class="section-title"><h2 id="api-title"><i data-lucide="plug"></i>模型中转站</h2><span id="api-badge" class="api-badge">未连接</span></div>
+          <form id="relay" autocomplete="off">
+            <label class="field" for="base"><span>Base URL</span><input id="base" spellcheck="false" inputmode="url" placeholder="https://relay.example.com/v1" maxlength="2048"></label>
+            <label class="field" for="key"><span>API Key</span><input id="key" type="password" autocomplete="new-password" maxlength="2048"></label>
+            <label class="field" for="model"><span>模型 ID</span><input id="model" spellcheck="false" maxlength="2048"></label>
+            <div class="budget-fields">
+              <label class="field" for="limit"><span>请求上限</span><input id="limit" type="number" min="0" max="9999" value="16" required></label>
+              <label class="field" for="output-limit"><span>输出 Token 上限</span><input id="output-limit" type="number" min="32" max="4096" value="256" required></label>
+            </div>
+            <div class="api-actions">
+              <button type="submit" class="button" value="save_api"><i data-lucide="save"></i>保存</button>
+              <button id="test" type="submit" class="button emphasis" value="test"><i data-lucide="zap"></i>测试连接</button>
+              <button id="test-vision" type="submit" class="button emphasis" value="test_vision"><i data-lucide="image"></i>测试图片</button>
+            </div>
+          </form>
+          <label class="field mode" for="mode"><span>选招模式</span><select id="mode">
+            <option value="local">本地规则</option><option value="turn">每回合一次</option><option value="action">每步由模型选招</option>
+          </select></label>
+          <div class="usage"><span id="calls">请求 0 / 16</span><span id="tokens">Token 0 入 / 0 出</span></div>
+          <p id="api-status" class="api-status" aria-live="polite"></p>
+        </section>
+      </aside>
+    </div>
+  </main>
+</body>
+</html>
