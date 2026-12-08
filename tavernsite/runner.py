@@ -5,7 +5,7 @@ import random
 from collections import deque
 from pathlib import Path
 from threading import Condition, Thread
-from time import monotonic
+from time import monotonic, sleep
 
 from tavern_agent import (
     DEFEND, EVERY_ACTION, GOALS, NORMAL, NO_MODEL, ONCE_PER_TURN, UPGRADE, WIN,
@@ -25,11 +25,36 @@ from .windows_game import GameNotForeground, WindowsGame, WindowUnavailable
 from .api_protocols import base_url
 from .combat_journal import CombatJournal
 from .combat_engine import CombatEngine, combat_signature, describe_odds
+from .match_audit import MatchAudit
 
 
 logger = logging.getLogger(__name__)
 MODES = {"local": NO_MODEL, "turn": ONCE_PER_TURN, "action": EVERY_ACTION}
 HOME_DATA = Path(os.environ.get("LOCALAPPDATA", Path.home()))
+RECRUIT_DEADLINE_MARGIN = 3.0
+FAST_VISION_TIMEOUT_SECONDS = 12.0
+PHASE_PROBE_TIMEOUT_SECONDS = 8.0
+PHASE_PROBE_LIMIT = 3
+OBSERVED_END_BUTTON = (779, 460)  # Repeatedly observed from fresh recruit frames in local decision logs.
+
+
+def recruit_request_budget(deadline, now, margin=RECRUIT_DEADLINE_MARGIN):
+    """Return a bounded model wait that reserves time before the known turn deadline."""
+    if not isinstance(deadline, (int, float)) or not isinstance(now, (int, float)):
+        return 25.0
+    remaining = deadline - now
+    return 0.0 if remaining <= margin else min(25.0, remaining - margin)
+
+
+def recruit_deadline_due(deadline, now, margin=RECRUIT_DEADLINE_MARGIN):
+    return (isinstance(deadline, (int, float)) and isinstance(now, (int, float))
+            and deadline - now <= margin)
+
+
+def deadline_probe_should_pause(phase, deadline_due, attempted_turn, turn):
+    """Pause after the single deadline probe fails to establish a phase transition."""
+    return (deadline_due and attempted_turn is not False and attempted_turn == turn
+            and phase not in ("combat", "choose", "queue", "result", "home", "lobby"))
 
 
 def number(data, key, minimum, maximum):
@@ -49,7 +74,10 @@ def display_card(card):
 
 
 class Runner:
-    def __init__(self, save_path=None, *, live_only=False):
+    def __init__(self, save_path=None, *, live_only=False, coach_mode=False):
+        self.coach_mode = coach_mode
+        self.coach_advice = {}
+        self.coach_suggestions = 0
         self.live_only = live_only
         self.save_path = save_path or HOME_DATA / "TavernAgentDjango" / "session.json"
         self.cv = Condition()
@@ -80,7 +108,7 @@ class Runner:
         self.calls = self.input_tokens = self.output_tokens = 0
         self.save_failed = False
         self.live_enabled = False
-        self.live_queue = True
+        self.live_queue = not self.coach_mode
         self.live_busy = False
         self.live_status = "等待启动"
         self.live_phase = None
@@ -106,6 +134,7 @@ class Runner:
         self.live_log_matched = False
         self.verifier = ActionVerifier()
         self.state_memory = StateMemory()
+        self.match_audit = None
         self.decision_log = DecisionLog(self.save_path.parent / "live-decisions.jsonl")
         if not live_only:
             self.restore()
@@ -306,6 +335,7 @@ class Runner:
 
     def command_live(self, operation, log_window=None):
         if operation == "live_stop":
+            self.coach_advice = {}
             self.live_enabled = False
             self.live_focus_lost = False
             self.live_status = "已停止"
@@ -324,7 +354,9 @@ class Runner:
         self.invalidate()
         self.live_enabled = True
         self.live_busy = True
-        self.live_queue = True
+        self.live_queue = not self.coach_mode
+        self.coach_advice = {}
+        self.coach_suggestions = 0
         self.live_phase = None
         self.live_result = ""
         self.live_history.clear()
@@ -343,13 +375,15 @@ class Runner:
         self.live_log_checked = False
         self.live_log_matched = False
         self.live_status = "等待客户端截图"
-        self.log("已启动实机模式")
+        self.log("已启动实时教练 · 仅观察和建议" if self.coach_mode else "已启动实机模式")
         Thread(target=self.run_live, args=(log_window if type(log_window) is int and log_window > 0 else None,),
                name="hearthstone-client", daemon=True).start()
 
     def live_snapshot(self):
         with self.cv:
             return {"active": self.live_enabled, "status": self.live_status, "phase": self.live_phase,
+                    "coach_mode": self.coach_mode, "coach_advice": dict(self.coach_advice),
+                    "coach_suggestions": self.coach_suggestions,
                     "result": self.live_result, "busy": self.live_busy, "focus_lost": self.live_focus_lost,
                     "objective": WIN, "objective_description": GOALS[WIN],
                     "estimate": self.live_estimate, "recorded_fights": len(self.live_memory.details),
@@ -388,11 +422,12 @@ class Runner:
                     self.save_combat_history()
 
     def run_live(self, log_window=None):
-        client = WindowsGame(log_window) if log_window else WindowsGame()
+        client = WindowsGame(log_window, read_only=self.coach_mode)
         deadline = monotonic() + 45 * 60
         planner = RecruitStrategy(self.live_tribe)
         self.verifier = ActionVerifier()
         self.state_memory = StateMemory()
+        self.match_audit = MatchAudit(self.save_path.parent)
         powerlog = PowerLog(self.live_log_folder) if self.live_log_folder else None
         while True:
             with self.cv:
@@ -402,7 +437,11 @@ class Runner:
                     self.live_status = "已达 45 分钟实机时限"
                     break
             try:
-                self.play_live(client, planner, powerlog, deadline)
+                if self.coach_mode:
+                    from .coach import CoachSession
+                    CoachSession(self, client, powerlog).run(deadline)
+                else:
+                    self.play_live(client, planner, powerlog, deadline)
                 with self.cv:
                     if self.live_enabled and monotonic() < deadline:
                         self.cv.wait_for(lambda: not self.live_enabled, 0.25)
@@ -429,11 +468,15 @@ class Runner:
                     self.log("实机自动恢复", self.live_status)
                     self.cv.wait_for(lambda: not self.live_enabled, 0.5)
         with self.cv:
+            if self.match_audit and not self.match_audit.completed:
+                self.match_audit.record(self.live_phase, "stopped_incomplete")
             self.live_enabled = False
             self.live_busy = False
             self.live_focus_lost = False
 
     def play_live(self, client, planner, powerlog, deadline):
+        if self.coach_mode:
+            raise ValueError("教练模式禁止进入自动操作流程")
         interval = 0.0
         consecutive_errors = 0
         previous_error = ""
@@ -445,6 +488,11 @@ class Runner:
         recovery = ""
         recovery_reads = 0
         recovery_turn = None
+        hand_followup = False
+        recruit_deadline = None
+        recruit_deadline_turn = None
+        deadline_end_attempted_turn = False
+        phase_probe_count = 0
         while True:
             with self.cv:
                 self.cv.wait_for(lambda: not self.live_enabled, interval)
@@ -453,6 +501,7 @@ class Runner:
                 if monotonic() >= deadline:
                     self.live_status = "已达 45 分钟实机时限"
                     return
+            captured_at = monotonic()
             try:
                 identity, frame, image = client.capture()
             except WindowUnavailable as exc:
@@ -480,7 +529,29 @@ class Runner:
                     self.live_enabled = False
                     return
                 self.calls += 1
-                self.live_status = "等待视觉模型选招"
+                request_scope = "hand" if hand_followup else "fast"
+                hand_followup = False  # One short hand check; other frames use the fast observation contract.
+                deadline_now = monotonic()
+                deadline_due = self.live_phase == "recruit" and recruit_deadline_due(recruit_deadline, deadline_now)
+                request_budget = (PHASE_PROBE_TIMEOUT_SECONDS
+                                  if deadline_due and deadline_end_attempted_turn == recruit_deadline_turn else
+                                  min(FAST_VISION_TIMEOUT_SECONDS,
+                                      recruit_request_budget(recruit_deadline, deadline_now))
+                                  if self.live_phase == "recruit" else FAST_VISION_TIMEOUT_SECONDS)
+                if (deadline_due and
+                        deadline_end_attempted_turn != recruit_deadline_turn):
+                    revision = self.revision
+                    protect_deadline = True
+                else:
+                    protect_deadline = False
+                    if deadline_due:
+                        request_scope = "phase"
+                if request_scope == "phase":
+                    phase_probe_count += 1
+                self.live_status = ("截止后快速确认转场" if deadline_due and
+                                    deadline_end_attempted_turn == recruit_deadline_turn else
+                                    "快速复核当前手牌与发现" if request_scope == "hand" else
+                                    "等待视觉模型选招")
                 endpoint = self.endpoint
                 goal = GOALS[self.goal]
                 history = list(self.live_history)
@@ -490,12 +561,42 @@ class Runner:
                 estimate = self.live_estimate
                 plan = planner.plan.summary if planner.plan else f"阵容偏好：{TRIBES[self.live_tribe]}"
 
+            if protect_deadline:
+                sent_end = self.send_deadline_end(client, revision)
+                if self.match_audit:
+                    self.match_audit.record("recruit", "deadline_end_sent" if sent_end else "deadline_end_rejected",
+                                            self.match_audit.turn, "end",
+                                            result={"remaining_seconds": round(max(0.0, recruit_deadline - monotonic()), 3),
+                                                    "safety_margin_seconds": RECRUIT_DEADLINE_MARGIN,
+                                                    "source": "locally_observed_fresh_end_control"})
+                if sent_end:
+                    self.log("回合截止保护", "只剩安全余量，已跳过模型等待并尝试结束本回合", "local")
+                    self.live_history.append("recruit deadline guard: end attempt; no model wait")
+                else:
+                    self.log("回合截止保护未执行", "前台、焦点或结束按钮目标校验未通过；不使用过期坐标", "local")
+                # An attempt counts even if input validation rejected it.
+                deadline_end_attempted_turn = recruit_deadline_turn
+                interval = .12 if sent_end else .05
+                continue
+
             started = monotonic()
             try:
                 move, tokens = request_move(endpoint, image, goal, history, allow_queue, opponent_memory, estimate, plan,
-                                            " · ".join(filter(None, (recovery, verifier.context()))), rules)
+                                            " · ".join(filter(None, (recovery, verifier.context()))), rules,
+                                            request_scope, request_budget)
             except RetryableVisionError as exc:
                 consecutive_errors += 1
+                deadline_remaining = (recruit_deadline - monotonic()
+                                      if self.live_phase == "recruit" and recruit_deadline is not None else None)
+                if self.match_audit:
+                    self.match_audit.record(
+                        self.live_phase or "unknown", "api_failure",
+                        kind=getattr(exc, "category", "request_failed"),
+                        timing={"elapsed_seconds": getattr(exc, "elapsed_seconds", None)},
+                        result={"stage": getattr(exc, "stage", "response"),
+                                "attempt": consecutive_errors, "scope": request_scope,
+                                "deadline_remaining_seconds": round(deadline_remaining, 3)
+                                if deadline_remaining is not None else None})
                 with self.cv:
                     if self.live_enabled:
                         self.live_model_time = round(monotonic() - started, 2)
@@ -503,6 +604,35 @@ class Runner:
                         if str(exc) != previous_error or consecutive_errors in (1, 3, 6):
                             self.log("视觉请求待恢复", self.live_status)
                 previous_error = str(exc)
+                if deadline_remaining is not None and deadline_remaining <= RECRUIT_DEADLINE_MARGIN:
+                    if deadline_end_attempted_turn != recruit_deadline_turn:
+                        sent_end = self.send_deadline_end(client, revision)
+                        deadline_end_attempted_turn = recruit_deadline_turn
+                        if self.match_audit:
+                            self.match_audit.record("recruit", "deadline_end_sent" if sent_end else "deadline_end_rejected",
+                                                    self.match_audit.turn, "end",
+                                                    result={"remaining_seconds": round(max(0.0, deadline_remaining), 3),
+                                                            "safety_margin_seconds": RECRUIT_DEADLINE_MARGIN,
+                                                            "source": "request_budget_expired"})
+                        self.log("回合截止保护", "模型预算已耗尽；" +
+                                 ("已尝试结束本回合" if sent_end else "当前画面校验未通过，未冒险沿用坐标"), "local")
+                    else:
+                        if self.match_audit:
+                            self.match_audit.record("recruit", "deadline_probe_stalled", self.match_audit.turn,
+                                                    result={"stage": getattr(exc, "stage", "response"),
+                                                            "action": "bounded_phase_recovery",
+                                                            "attempt": phase_probe_count,
+                                                            "maximum_attempts": PHASE_PROBE_LIMIT})
+                        if phase_probe_count >= PHASE_PROBE_LIMIT:
+                            with self.cv:
+                                self.live_status = "阶段识别连续失败，已停止；请检查模型连接"
+                                self.live_enabled = False
+                            self.log("阶段恢复失败", "已达三次阶段复核上限；停止空耗请求，日志保留失败阶段", "local")
+                            return
+                        self.live_status = "阶段复核暂时失败，退避后自动重试"
+                        self.log("阶段自动恢复", f"复核 {phase_probe_count}/{PHASE_PROBE_LIMIT} 失败；不执行旧回合动作", "local")
+                    interval = min(4.0, max(1.0, phase_probe_count * 1.5))
+                    continue
                 interval = min(4.0, consecutive_errors * .6)
                 continue
             if consecutive_errors:
@@ -539,6 +669,28 @@ class Runner:
                     continue
                 previous_phase = self.live_phase
                 self.live_phase = move.phase
+                if request_scope == "phase" and move.phase == "unknown":
+                    if phase_probe_count >= PHASE_PROBE_LIMIT:
+                        self.live_status = "连续三次无法识别阶段，已停止"
+                        self.live_enabled = False
+                        if self.match_audit:
+                            self.match_audit.record("unknown", "phase_recovery_exhausted")
+                        return
+                    # Keep the old deadline guard until a real phase is observed.
+                    self.live_phase = previous_phase
+                    interval = min(4.0, max(1.0, phase_probe_count * 1.5))
+                    continue
+                if move.phase in ("combat", "choose", "queue", "result", "home", "lobby"):
+                    recruit_deadline = None
+                    recruit_deadline_turn = None
+                    deadline_end_attempted_turn = False
+                    phase_probe_count = 0
+                if move.phase == "recruit" and previous_phase != "recruit":
+                    planner.begin_recruit()
+                if self.match_audit and (move.phase != previous_phase or move.phase == "recruit"):
+                    self.match_audit.record(move.phase, "observed", move.recruit_state.get("turn"),
+                                            timing={"model_seconds": self.live_model_time,
+                                                    "request_scope": request_scope})
                 if move.phase != "combat":
                     self.live_combat_info = None
                     if self.combat_last_result:
@@ -571,10 +723,25 @@ class Runner:
                     verdict = verifier.observe(move.phase, {})
                     if verdict.outcome not in ("none", "pending"):
                         self.log("操作结果核对", verdict.reason)
+                        if self.match_audit:
+                            self.match_audit.record(move.phase, "effect_" + verdict.outcome,
+                                                    kind=verdict.action.kind if verdict.action else None)
                 if move.phase == "recruit":
                     if move.parse_diagnostics:
                         self.log("候选解析诊断", " / ".join(move.parse_diagnostics), "local")
                     recruit = state_memory.observe(move.recruit_state, powerlog)
+                    observed_turn = int_field(recruit, "turn", 1, 100)
+                    observed_seconds = int_field(recruit, "seconds", 0, 120)
+                    if observed_seconds is not None and observed_seconds > 0:
+                        observed_deadline = captured_at + observed_seconds
+                        if observed_turn is not None and observed_turn != recruit_deadline_turn:
+                            recruit_deadline_turn = observed_turn
+                            recruit_deadline = observed_deadline
+                            deadline_end_attempted_turn = False
+                            phase_probe_count = 0
+                        else:
+                            recruit_deadline = (observed_deadline if recruit_deadline is None else
+                                                min(recruit_deadline, observed_deadline))
                     forecast = self.live_memory.forecast(recruit)
                     if forecast:
                         self.combat_engine.submit(forecast)
@@ -591,6 +758,9 @@ class Runner:
                         self.log("操作已确认" if verdict.outcome == "confirmed" else "操作尚未确认", verdict.reason, "local")
                         if verdict.outcome == "confirmed" and verdict.action:
                             planner.confirmed(recruit, verdict.action)
+                        if self.match_audit:
+                            self.match_audit.record("recruit", "effect_" + verdict.outcome,
+                                                    recruit.get("turn"), verdict.action.kind)
                         self.decision_log.record(recruit, observed_options, verdict.action, verdict.reason, (), {},
                                                  "effect_" + verdict.outcome, endpoint.key)
                         if verdict.outcome == "unresolved":
@@ -600,7 +770,45 @@ class Runner:
                                 planner.action_key(item) != planner.action_key(verdict.action))
                     seconds = int_field(recruit, "seconds", 0, 120)
                     if seconds is not None:
-                        recruit["seconds"] = max(0, seconds - int(monotonic() - started))
+                        recruit["seconds"] = max(0, seconds - int(monotonic() - captured_at))
+                        if not recruit.get("pending_choice") and monotonic() - captured_at >= seconds:
+                            self.live_status = "模型回复到达时本帧回合时限已过，立即重读"
+                            recovery = self.live_status
+                            if self.match_audit:
+                                self.match_audit.record("recruit", "stale_response", recruit.get("turn"))
+                            if request_scope == "phase" and phase_probe_count >= PHASE_PROBE_LIMIT:
+                                self.live_status = "阶段复核持续过期，已达恢复上限"
+                                self.live_enabled = False
+                                return
+                            interval = .05
+                            continue
+                    if deadline_probe_should_pause(
+                            move.phase, recruit_deadline_due(recruit_deadline, monotonic()),
+                            deadline_end_attempted_turn, recruit_deadline_turn):
+                        if self.match_audit:
+                            self.match_audit.record("recruit", "deadline_probe_stalled", recruit.get("turn"),
+                                                    result={"observed_phase": move.phase,
+                                                            "action": "bounded_phase_recovery",
+                                                            "attempt": phase_probe_count,
+                                                            "maximum_attempts": PHASE_PROBE_LIMIT})
+                        if phase_probe_count >= PHASE_PROBE_LIMIT:
+                            self.live_status = "阶段复核仍未确认转场，已达恢复上限"
+                            self.live_enabled = False
+                            self.log("阶段恢复失败", "三次新帧仍无法确认转场；停止空耗请求", "local")
+                            return
+                        self.live_status = "等待真实阶段变化，自动复核"
+                        interval = min(4.0, max(1.0, phase_probe_count * 1.5))
+                        continue
+                    if recruit_deadline_due(recruit_deadline, monotonic()):
+                        self.live_status = "回合安全截止内；等待结束/战斗转场，不再消费金币"
+                        if self.match_audit:
+                            self.match_audit.record("recruit", "deadline_phase_probe_only",
+                                                    recruit.get("turn"),
+                                                    result={"deadline_end_attempted":
+                                                            deadline_end_attempted_turn == recruit_deadline_turn,
+                                                            "remaining_seconds": round(max(0.0, recruit_deadline - monotonic()), 3)})
+                        interval = 1.0
+                        continue
                     if recruit.get("turn") != recovery_turn:
                         recovery_reads = 0
                         recovery_turn = recruit.get("turn")
@@ -642,11 +850,11 @@ class Runner:
                     else:
                         recovery = ""
                         recovery_reads = 0
-                        follow_up = move.follow_up if (option.kind == "buy" and move.point == option.point
-                                                       and move.destination == option.destination
-                                                       and recruit.get("hand") == []) else None
-                        move = move_for_option(option, detail, follow_up)
+                        move = move_for_option(option, detail)
                 else:
+                    if move.phase in ("combat", "choose", "queue", "result", "lobby", "home"):
+                        recruit_deadline = None
+                        recruit_deadline_turn = None
                     recovery = ""
                     recovery_reads = 0
                 self.live_seen_match |= move.phase in ("choose", "recruit", "combat")
@@ -658,9 +866,14 @@ class Runner:
                     self.live_result = " · ".join(filter(None, result))
                     self.live_status = "模型识别到结算" if self.live_seen_match else "模型识别到已有结算"
                     self.log(self.live_status, self.live_result)
+                    if self.match_audit:
+                        self.match_audit.record("result", "observed_result",
+                                                result={"placement": move.placement, "rating": move.rating})
                     self.live_enabled = False
                     return
                 if move.action == "wait":
+                    if self.match_audit and move.phase == "recruit":
+                        self.match_audit.record("recruit", "needs_observation", recruit.get("turn"))
                     if move.phase == "recruit":
                         self.decision_log.record(recruit, observed_options, None, move.reason, planner.last_ranked,
                                                  projections, "needs_observation", endpoint.key)
@@ -672,15 +885,32 @@ class Runner:
                     interval = {"queue": 1.5, "combat": 0.7, "choose": 0.25}.get(move.phase, 0.65)
                     continue
                 input_started = monotonic()
+                if powerlog:
+                    powerlog.poll()
+                log_before = (powerlog.action_snapshot() if powerlog and option and
+                              move.phase == "recruit" and option.kind in ("buy", "play", "magnetize", "sell")
+                              else None)
                 sent = self.send_live_move(client, identity, frame, move, revision,
                                            focus_budget=max(0, min(4.0, 12.0 - (monotonic() - started)))
                                            if option and option.kind in ("buy", "play", "magnetize", "power") else 0)
                 self.live_input_ms = round((monotonic() - input_started) * 1000, 1)
+                if self.match_audit:
+                    self.match_audit.record(move.phase, "input_sent" if sent else "input_rejected",
+                                            kind=move.gameplay_kind or move.choice or move.action,
+                                            timing={"model_seconds": self.live_model_time,
+                                                    "input_ms": self.live_input_ms})
                 self.log("耗时分段", f"模型 {self.live_model_time:.2f} 秒 · 本地策略 {self.live_plan_ms or 0:.0f}ms · 输入及焦点等待 {self.live_input_ms:.0f}ms", "local")
                 if sent:
                     if option:
                         planner.sent(recruit, option)
                         verifier.sent(recruit, option)
+                        self.confirm_logged_action(powerlog, log_before, option, recruit,
+                                                   planner, verifier)
+                        if option.kind in ("buy", "choice", "spell"):
+                            hand_followup = True
+                        elif option.kind in ("play", "magnetize"):
+                            hand_count = recruit.get("hand_count")
+                            hand_followup = type(hand_count) is int and hand_count > 1
                     self.live_queue &= move.phase != "lobby"
                     choice = {"hero": "已点击英雄头像", "confirm": "已点击确认",
                               "free_option": "已点击免费选项"}.get(move.choice)
@@ -706,7 +936,58 @@ class Runner:
                                                      "input_and_focus_ms": self.live_input_ms,
                                                      "mouse_action": move.action, "source": move.point,
                                                      "destination": move.destination})
-            if sent and move.follow_up:
+            retry_failed = False
+            transition_check = getattr(client, "check_drag_transition", None)
+            if (sent and move.phase == "recruit" and move.action == "drag" and option
+                    and verifier.pending is not None
+                    and option.kind in ("buy", "play", "sell", "spell", "magnetize")
+                    and callable(transition_check)):
+                try:
+                    transition, fresh_frame = transition_check(identity, frame, move)
+                except WindowUnavailable:
+                    transition, fresh_frame = "unavailable", None
+                if transition == "unchanged" and fresh_frame is not None:
+                    if self.match_audit:
+                        self.match_audit.record("recruit", "input_retry_no_visible_effect", recruit.get("turn"),
+                                                option.kind)
+                    retry_started = monotonic()
+                    retried = self.send_live_move(client, identity, fresh_frame, move, revision, focus_budget=0)
+                    retry_ms = round((monotonic() - retry_started) * 1000, 1)
+                    if self.match_audit:
+                        self.match_audit.record("recruit", "input_retry_sent" if retried else "input_retry_rejected",
+                                                recruit.get("turn"), option.kind,
+                                                timing={"input_ms": retry_ms})
+                    if retried:
+                        self.live_history.append(f"recruit {option.kind} bounded retry after unchanged target zones")
+                        self.log("拖拽未见变化，复核后重试一次",
+                                 f"源区和目标区连续两帧未变化 · {retry_ms:.0f}ms · 不再追加重试", "local")
+                        if log_before is not None:
+                            self.confirm_logged_action(powerlog, log_before, option, recruit,
+                                                       planner, verifier)
+                        if verifier.pending is not None:
+                            try:
+                                retry_transition, _ = transition_check(identity, fresh_frame, move)
+                            except WindowUnavailable:
+                                retry_transition = "unavailable"
+                            if retry_transition != "changed":
+                                hand_followup = False
+                                recovery = (f"{option.kind} 拖拽和一次重试后均未确认效果；"
+                                            "不能假定牌已进入手牌。重读本帧商店、手牌和金币，重新定位牌中心。")
+                                self.live_status = "拖拽效果未确认，立即重新定位"
+                                if self.match_audit:
+                                    self.match_audit.record("recruit", "input_no_effect_reobserve",
+                                                            recruit.get("turn"), option.kind,
+                                                            result={"next_scope": "fast",
+                                                                    "transition": retry_transition})
+                                self.log("操作未生效，重新定位", recovery, "local")
+                    else:
+                        retry_failed = True
+                        hand_followup = False
+                        recovery = "上次拖拽重试被拒，重新观察商店与手牌，不假定购买成功。"
+                        self.log("拖拽重试已放弃", "复核期间焦点或画面变化，不复用旧坐标", "local")
+                elif transition == "changed":
+                    self.log("拖拽后画面变化", "已跳过重试，下一帧按新画面确认效果", "local")
+            if sent and move.follow_up and not retry_failed:
                 with self.cv:
                     if not self.live_enabled or revision != self.revision:
                         continue
@@ -718,8 +999,74 @@ class Runner:
                         self.live_history.append("recruit 已在复查手牌后继续打出随从")
                         self.log("连续操作", "观察到商店及手牌变化后，已尝试打出新随从")
 
+    def confirm_logged_action(self, powerlog, before, option, state, planner, verifier):
+        """Use bounded local log deltas to confirm a card action without model latency."""
+        if not powerlog or before is None:
+            return False
+        card = lookup(option.name)
+        card_id = card["id"] if card else (option.name if isinstance(option.name, str) and
+                                            option.name.startswith("BG") else None)
+        zone = {"buy": "shop", "play": "hand", "magnetize": "hand", "sell": "board"}.get(option.kind)
+        visible = state.get(zone) if zone else None
+        source_entity = None
+        if (isinstance(visible, list) and type(option.from_slot) is int and
+                0 <= option.from_slot < len(visible)):
+            source = visible[option.from_slot]
+            if isinstance(source, dict) and source.get("stats_source") == "matched_power_log":
+                source_entity = source.get("entity_id")
+        for attempt in range(4):
+            powerlog.poll()
+            if powerlog.confirm_transition(before, option.kind, card_id, option.from_slot,
+                                           source_entity=source_entity):
+                verdict = verifier.confirmed_from_local_log(option)
+                if verdict.outcome != "confirmed":
+                    return False
+                if option.kind == "play":
+                    after = dict(state)
+                    board = list(state.get("board") or [])
+                    hand = list(state.get("hand") or [])
+                    played = (card["id"] if card else
+                              hand[option.from_slot] if type(option.from_slot) is int and
+                              0 <= option.from_slot < len(hand) else option.name)
+                    board.append(played)
+                    if type(option.from_slot) is int and 0 <= option.from_slot < len(hand):
+                        hand.pop(option.from_slot)
+                    after.update(board=board, hand=hand,
+                                 board_count=len(board), hand_count=len(hand))
+                    planner.confirmed(after, option)
+                if self.match_audit:
+                    self.match_audit.record("recruit", "effect_confirmed", state.get("turn"),
+                                            option.kind,
+                                            result={"source": "matched_power_log"})
+                self.log("操作已由日志确认", f"{option.kind} · 实体区域迁移已记录", "local")
+                return True
+            if attempt < 3:
+                sleep(.08)
+        return False
+
+    def send_deadline_end(self, client, revision):
+        """One guarded fresh-frame end-turn attempt inside the reserved deadline margin."""
+        if getattr(self, "coach_mode", False):
+            return False
+        try:
+            identity, frame, _ = client.capture()
+        except WindowUnavailable as exc:
+            self.live_status = str(exc)
+            return False
+        move = Move("unknown", "click", OBSERVED_END_BUTTON, None,
+                    "回合截止保护；仅尝试结束，不继续等待模型", gameplay_kind="end")
+        try:
+            return self.send_live_move(client, identity, frame, move, revision, focus_budget=0)
+        except WindowUnavailable as exc:
+            client.last_rejection = str(exc)
+            self.live_status = str(exc)
+            return False
+
     def send_live_move(self, client, identity, frame, move, revision, focus_budget=4.0):
         """Hold a short-lived decision through focus loss; client revalidates pixels."""
+        if getattr(self, "coach_mode", False):
+            client.last_rejection = "教练模式只提供建议，禁止游戏输入"
+            return False
         expires = monotonic() + focus_budget
         waiting = False
         while True:

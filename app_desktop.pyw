@@ -17,6 +17,7 @@ from tavernsite.combat_journal import recent_sessions
 from tavernsite.windows_game import (
     WindowUnavailable, confirm_hearthstone, controller_is_foreground, focus_hearthstone,
     hearthstone_log_folder, show_live_log, maintain_live_log, emergency_stop_pressed, find_hearthstone_logs, ensure_readable_game,
+    find_hearthstone_window,
 )
 
 
@@ -31,7 +32,7 @@ class Desktop(ConnectionPreferences, DesktopUI):
         self.refresh_callback = None
         self.catalog_callback = None
         self.last_saved_settings = None
-        self.runner = Runner(live_only=True)
+        self.runner = Runner(live_only=True, coach_mode=True)
         self.startup_loader = StartupLoader(self.settings_store, self.runner_history_folder, find_hearthstone_logs,
                                             set_client_from_logs, catalog_status, recent_sessions)
         self.messages = queue.SimpleQueue()
@@ -109,6 +110,10 @@ class Desktop(ConnectionPreferences, DesktopUI):
         self.live_status.set("已就绪 · 连接配置和本地牌库已在后台读取")
         self.runner.combat_engine.start()
         self.catalog_callback = self.root.after(500, self._initial_catalog_update)
+        import sys
+        if "--start-live" in sys.argv:
+            # Explicit launch flag only: a normal launch never starts spending API quota.
+            self.root.after(800, lambda: self.prepare(True))
 
     def _initial_catalog_update(self):
         self.catalog_callback = None
@@ -184,20 +189,20 @@ class Desktop(ConnectionPreferences, DesktopUI):
 
     def start(self):
         self.overlay_preview = False
-        self.panel_mode.set("●  对局进行中")
+        self.panel_mode.set("●  实时教练 · 你来操作")
         try:
-            self.handoff = focus_hearthstone()
+            self.handoff = find_hearthstone_window()
         except WindowUnavailable as exc:
             self.live_status.set(str(exc))
             return
-        self.live_status.set("正在切换到炉石客户端…")
+        self.live_status.set("已绑定炉石窗口；请自行切到游戏，教练仅观察")
         self.root.after(250, self.finish_handoff)
 
     def preview_overlay(self):
         if self.runner.live_snapshot()["busy"] or self.handoff is not None:
             return
         try:
-            self.game_window = focus_hearthstone()
+            self.game_window = find_hearthstone_window()
         except WindowUnavailable as exc:
             self.live_status.set(str(exc))
             return
@@ -214,7 +219,7 @@ class Desktop(ConnectionPreferences, DesktopUI):
             self.live_panel.update_idletasks()
             self.overlay_handle = show_live_log(self.live_panel.winfo_id(), self.game_window,
                                                 self.overlay_width, self.overlay_height)
-            confirm_hearthstone(self.game_window)
+            maintain_live_log(self.overlay_handle, self.game_window, self.overlay_width, self.overlay_height)
         except WindowUnavailable as exc:
             self.stop()
             self.live_status.set(str(exc))
@@ -227,7 +232,7 @@ class Desktop(ConnectionPreferences, DesktopUI):
             tribe = next(key for key, label in TRIBES.items() if label == self.tribe.get())
             self.runner.command({"operation": "live_tribe", "tribe": tribe})
             folder = hearthstone_log_folder(hwnd)
-            if ensure_readable_game(hwnd):
+            if not self.runner.coach_mode and ensure_readable_game(hwnd):
                 self.runner.log("已放大炉石窗口", "提升卡牌文字可读性，再读取当前局面")
             set_client_from_logs(folder)
             self.catalog_text.set(catalog_status()["text"])
@@ -239,10 +244,7 @@ class Desktop(ConnectionPreferences, DesktopUI):
             self.live_panel.update_idletasks()
             panel = show_live_log(self.live_panel.winfo_id(), hwnd, self.overlay_width, self.overlay_height)
             self.game_window, self.overlay_handle = hwnd, panel
-            try:
-                confirm_hearthstone(hwnd)
-            except WindowUnavailable:
-                focus_hearthstone()
+            maintain_live_log(panel, hwnd, self.overlay_width, self.overlay_height)
             self.runner.command({"operation": "live_start", "log_window": int(panel)})
         except (WindowUnavailable, ValueError) as exc:
             self.live_panel.withdraw()
@@ -263,6 +265,10 @@ class Desktop(ConnectionPreferences, DesktopUI):
             self.root.deiconify()
 
     def recover_focus(self, live):
+        if live.get("coach_mode"):
+            self.focus_recovery_at = None
+            self.focus_error = ""
+            return
         own_focus = controller_is_foreground(self.root.winfo_id()) or controller_is_foreground(self.live_panel.winfo_id())
         if not (live["active"] and live["focus_lost"] and own_focus):
             self.focus_recovery_at = None
@@ -413,6 +419,31 @@ class Desktop(ConnectionPreferences, DesktopUI):
 
 if __name__ == "__main__":
     import sys
+    if len(sys.argv) == 3 and sys.argv[1] == "--coach-report":
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock
+        from tavernsite.coach import make_advice
+        from tavernsite.live import Move, parse_move
+        from tavernsite.recruit import RecruitStrategy
+        from tavernsite.windows_game import WindowsGame
+        with TemporaryDirectory(prefix="coach-check-") as folder:
+            runner = Runner(save_path=Path(folder) / "session.json", live_only=True, coach_mode=True)
+            runner.live_enabled = True
+            client = Mock()
+            game = WindowsGame(read_only=True)
+            move = Move("lobby", "click", (770, 780), None, "fixture")
+            blocked = not runner.send_live_move(client, None, None, move, runner.revision)
+            deadline_blocked = not runner.send_deadline_end(client, runner.revision)
+            native_blocked = not game.act(None, None, move)
+            report = {"coach_mode": runner.coach_mode, "automatic_queue_disabled": not runner.live_queue,
+                      "runner_input_blocked": blocked, "deadline_input_blocked": deadline_blocked,
+                      "native_input_blocked": native_blocked, "client_act_never_called": not client.act.called,
+                      "client_capture_never_called_for_deadline": not client.capture.called}
+            runner.combat_engine.close()
+        Path(sys.argv[2]).write_text(json.dumps(report, indent=2), encoding="utf-8")
+        sys.exit(0 if all(report.values()) else 1)
     if len(sys.argv) == 3 and sys.argv[1] == "--settings-check":
         import json
         from pathlib import Path
@@ -494,7 +525,9 @@ if __name__ == "__main__":
         from pathlib import Path
         from tavernsite.catalog import BUNDLED, read_snapshot
         from tavernsite.recruit import lookup
-        set_client_from_logs(find_hearthstone_logs())
+        # This offline diagnostic must not enumerate every desktop window or
+        # depend on a live Hearthstone process. The app populates the runtime
+        # client version when a client is actually attached.
         report = catalog_status()
         bundled = read_snapshot(BUNDLED)
         report["bundled_build"] = bundled["build"]

@@ -11,6 +11,10 @@ from tavernsite.game_state import enrich_state
 from tavernsite import windows_game
 from tavernsite.windows_game import WindowsGame
 from tavern_agent import Endpoint
+from PIL import Image
+from PIL import ImageDraw
+import io
+import random
 
 shop = [{"name": None, "card_kind": "minion", "atk": attack, "hp": hp, "tier": 1}
         for attack, hp in ((2, 2), (2, 1), (2, 3))]
@@ -55,12 +59,12 @@ assert planner.decide(state, (inspect,))[0] is None
 assert "读牌预算" in planner.decide(state, (inspect,))[1]
 assert planner.decide({**state, "turn": 2}, (inspect,))[0] == inspect
 
-# Once the per-turn inspect budget is exhausted, keep the visible shop instead of idling.
+# Inspect exhaustion must not freeze a shop without a retention-value decision.
 freeze = Option("freeze", (630, 166), None, "", 0)
 planner = RecruitStrategy()
 assert planner.decide(state, (inspect, freeze))[0] == inspect
 planner.sent(state, inspect)
-assert planner.decide(state, (inspect, freeze))[0] == freeze
+assert planner.decide(state, (inspect, freeze))[0] is None
 assert not recruit_options([{**options[1], "costs_health": True}], state)
 assert not recruit_options([{**options[1], "hp": None}], state)
 
@@ -81,7 +85,7 @@ held = {**state, "gold": 0, "board": [{"name": None, "card_kind": "minion", "atk
         "hand": [{"name": None, "card_kind": "minion", "atk": 2, "hp": 3}], "hand_count": 1}
 sell_weakest = Option("sell", (400, 550), None, "slot0", 0, from_slot=0)
 selected, _ = purchase_planner.decide(enrich_state(held), (sell_weakest,))
-assert selected == sell_weakest, (selected, "full board should make room for the bought minion")
+assert selected != sell_weakest, (selected, "a purchase alone cannot justify an unevaluated sale")
 play_bought = Option("play", (500, 890), (500, 550), "未识别hand槽位1", 0,
                      from_slot=0, card_kind="minion", attack=2, health=3, available=True, anonymous=True)
 after_sale = {**held, "board": held["board"][:-1], "board_count": 6}
@@ -123,24 +127,67 @@ assert request_body(responses_endpoint, "instructions", "context", "image",
 class SlowHeaders:
     def open(self, request, timeout):
         assert timeout == 25
-        assert json.loads(request.data)["max_tokens"] == 1400
+        assert json.loads(request.data)["max_tokens"] == 3000
+        assert json.loads(request.data)["stream"] is True
         raise TimeoutError()
 class SlowBody:
     def open(self, request, timeout):
         assert timeout == 25
-        assert json.loads(request.data)["max_tokens"] == 1400
+        assert json.loads(request.data)["max_tokens"] == 3000
+        assert json.loads(request.data)["stream"] is True
         return self
     def __enter__(self): return self
     def __exit__(self, *args): return False
-    def read(self, size): raise TimeoutError()
-for opener, stage in ((SlowHeaders(), "响应头"), (SlowBody(), "响应体")):
+    def readline(self): raise TimeoutError()
+for opener, stage in ((SlowHeaders(), "响应头"), (SlowBody(), "流式读取")):
     with patch("tavernsite.live.build_opener", return_value=opener):
         try:
             request_image(endpoint, "data:image/jpeg;base64,fixture", "test", "test")
         except RetryableVisionError as error:
             assert stage in str(error) and "private-fixture-key" not in str(error)
+            assert error.category == "timeout" and error.elapsed_seconds is not None
+            assert error.stage == ("response_headers" if stage == "响应头" else "stream_read")
         else:
             raise AssertionError("Timeout wasn't surfaced")
+
+# Real screenshot encoding is bounded and lighter before upload to a relay.
+rng = random.Random(17)
+pixels = bytes(rng.randrange(256) for _ in range(1600 * 900 * 3))
+frame = Image.frombytes("RGB", (1600, 900), pixels)
+identity = (123, (0, 0, 1600, 900))
+game = WindowsGame()
+game.frame = lambda target: frame
+with patch("tavernsite.windows_game.hearthstone_foreground", side_effect=(identity, identity)):
+    captured_identity, original_frame, encoded = game.capture()
+baseline_thumbnail = frame.copy()
+baseline_thumbnail.thumbnail((1360, 900), Image.Resampling.LANCZOS)
+baseline = io.BytesIO()
+baseline_thumbnail.save(baseline, "JPEG", quality=86)
+reopened = Image.open(io.BytesIO(encoded))
+assert captured_identity == identity and original_frame.size == (1600, 900)
+assert reopened.size == baseline_thumbnail.size and len(encoded) < len(baseline.getvalue()), \
+    (reopened.size, len(encoded), len(baseline.getvalue()))
+
+# The local drag guard returns unchanged only after two stable screenshots and
+# refuses reuse of coordinates when either the target zone or whole phase changes.
+from types import SimpleNamespace
+identity=(123,(0,0,1000,800))
+drag=SimpleNamespace(action="drag",point=(400,360),destination=(500,900))
+before=Image.new("RGB",(1000,800),(20,20,20))
+game=WindowsGame()
+game.frame=lambda target: before.copy()
+with patch("tavernsite.windows_game.hearthstone_foreground",return_value=identity), \
+     patch("tavernsite.windows_game.significant_change",return_value=False), \
+     patch("tavernsite.windows_game.time.sleep"):
+    status,fresh=game.check_drag_transition(identity,before,drag)
+assert status=="unchanged" and fresh is not None
+changed=before.copy();ImageDraw.Draw(changed).rectangle((385,273,415,303),fill=(240,180,20))
+game.frame=lambda target: changed.copy()
+with patch("tavernsite.windows_game.hearthstone_foreground",return_value=identity), \
+     patch("tavernsite.windows_game.significant_change",return_value=False), \
+     patch("tavernsite.windows_game.time.sleep"):
+    status,_=game.check_drag_transition(identity,before,drag)
+assert status=="changed", status
 
 # Unsupported low-reasoning hints are retried once without the hint, then cached.
 from io import BytesIO
@@ -161,6 +208,67 @@ class FixtureResponse:
     def __enter__(self): return self
     def __exit__(self, *args): return False
     def read(self, size): return self.data
+
+# SSE delivers chunks incrementally, but only the complete JSON object reaches
+# the action parser; input is never executed from an incomplete model response.
+from tavernsite.live import read_chat_stream
+class StreamFixture:
+    def __init__(self, lines): self.lines=iter(lines)
+    def readline(self): return next(self.lines,b"")
+stream_text=json.dumps({"phase":"recruit","action":"wait","recruit":{"gold":3},"options":[]})
+chunks=[stream_text[:27],stream_text[27:]]
+lines=[b"data: "+json.dumps({"choices":[{"delta":{"content":part},"finish_reason":None}]}).encode()+b"\n" for part in chunks]
+lines += [b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n",b"data: [DONE]\n"]
+stream_reply=read_chat_stream(StreamFixture(lines),100000,0)
+assert stream_reply["choices"][0]["message"]["content"]==stream_text
+assert parse_move(stream_reply["choices"][0]["message"]["content"],False).phase=="recruit"
+
+class StreamResponse(StreamFixture):
+    def __enter__(self): return self
+    def __exit__(self,*args): return False
+class StreamingRelay:
+    def open(self, request, timeout):
+        body=json.loads(request.data)
+        assert body["stream"] is True and timeout==25
+        lines=[b"data: "+json.dumps({"choices":[{"delta":{"content":part},
+                                                   "finish_reason":None}]}).encode()+b"\n" for part in chunks]
+        lines += [b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+                  b"data: [DONE]\n"]
+        return StreamResponse(lines)
+stream_key=(endpoint.url,endpoint.model,endpoint.protocol)
+live_module._STREAM_SUPPORT.pop(stream_key,None)
+live_module._LOW_REASONING_SUPPORT[stream_key]=False
+with patch("tavernsite.live.build_opener",return_value=StreamingRelay()):
+    stream_result=request_image(endpoint,"data:image/jpeg;base64,fixture","instructions","context")
+assert stream_result["choices"][0]["message"]["content"]==stream_text
+assert parse_move(stream_result["choices"][0]["message"]["content"],False).phase=="recruit"
+try:
+    read_chat_stream(StreamFixture([b"data: {\"choices\":[\n"]),5,0)
+except RetryableVisionError as error:
+    assert error.category=="response_too_large"
+else:
+    raise AssertionError("SSE response limit was not enforced")
+
+# An explicit relay rejection disables streaming for this endpoint only, so a
+# compatible non-stream reply gets one retry and later requests avoid the probe.
+class StreamUnsupported:
+    def __init__(self): self.requests=[]
+    def open(self, request, timeout):
+        body=json.loads(request.data);self.requests.append(body)
+        if body["stream"]:
+            raise HTTPError(request.full_url,400,"unsupported",{},
+                            BytesIO(b'{"error":"streaming not supported"}'))
+        return FixtureResponse(json.dumps({"choices":[{"message":{"content":"blue"},
+                                                         "finish_reason":"stop"}]}).encode())
+fallback=StreamUnsupported()
+stream_key=(endpoint.url,endpoint.model,endpoint.protocol)
+live_module._STREAM_SUPPORT.pop(stream_key,None)
+with patch("tavernsite.live.build_opener",return_value=fallback):
+    request_image(endpoint,"data:image/jpeg;base64,fixture","instructions","context")
+    request_image(endpoint,"data:image/jpeg;base64,fixture","instructions","context")
+assert len(fallback.requests)==3 and fallback.requests[0]["stream"] is True
+assert fallback.requests[1]["stream"] is False and fallback.requests[2]["stream"] is False
+
 unsupported=LowReasoningUnsupported()
 support_key=(endpoint.url,endpoint.model,endpoint.protocol)
 live_module._LOW_REASONING_SUPPORT.pop(support_key,None)
@@ -199,4 +307,4 @@ with patch.object(windows_game, "user32", user32), patch.object(windows_game, "h
      patch.object(windows_game.time, "sleep"):
     assert game.act(identity, object(), targeted)
     assert move.call_count == 2 and click.call_count == 4
-print("Passed: null-name buys at observed screen positions, opening tempo, slot-based recovery, hand play, inspect budget, capacity/cost checks, and timeout stages.")
+print("Passed: null-name buys at observed screen positions, opening tempo, slot-based recovery, hand play, inspect budget, capacity/cost checks, two-frame drag stability guard, SSE complete-JSON parsing, oversized-stream rejection, cached non-stream relay fallback, and timeout stages.")

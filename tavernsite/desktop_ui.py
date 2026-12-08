@@ -19,7 +19,7 @@ FONT = "Microsoft YaHei UI"
 
 class DesktopUI(CombatUI):
     def build(self):
-        self.root.title("酒馆战棋 Agent · 对局控制台")
+        self.root.title("酒馆战棋 Agent · 实时教练")
         self.root.geometry("1180x800")
         self.root.minsize(1020, 740)
         self.root.configure(background=BG)
@@ -60,7 +60,7 @@ class DesktopUI(CombatUI):
         main.rowconfigure(3, weight=1)
         header = tk.Frame(main, background=BG)
         header.grid(row=0, column=0, sticky="ew", pady=(0, 12))
-        tk.Label(header, text="对局控制台", font=(FONT, 23, "bold"),
+        tk.Label(header, text="实时教练", font=(FONT, 23, "bold"),
                  background=BG, foreground=INK).pack(anchor="w")
         tk.Label(header, text="看清每一步决策，掌握对局进度。", font=(FONT, 10),
                  background=BG, foreground=MUTED).pack(anchor="w", pady=(5, 0))
@@ -93,7 +93,7 @@ class DesktopUI(CombatUI):
         for index, (title, value, detail) in enumerate((
             ("模型请求", self.metric_calls, self.token_text),
             ("最近请求耗时", self.metric_latency, "秒 / 次"),
-            ("已确认操作", self.metric_actions, self.action_detail),
+            ("建议次数", self.metric_actions, self.action_detail),
             ("开战记录", self.metric_fights, "场阵容已记录"),
         )):
             card = self._card(metrics)
@@ -152,9 +152,9 @@ class DesktopUI(CombatUI):
         combat.bind("<Configure>", lambda e: combat.configure(wraplength=max(200, e.width)))
         actions = tk.Frame(main, background=BG)
         actions.grid(row=5, column=0, sticky="ew")
-        tk.Label(actions, text="操作时请保持炉石在前台", background=BG, foreground=MUTED,
+        tk.Label(actions, text="你来操作 · 教练仅观察前台画面并提供建议", background=BG, foreground=MUTED,
                  font=(FONT, 9)).pack(side="left")
-        self.start_button = ttk.Button(actions, text="开始自动对局", style="Primary.TButton",
+        self.start_button = ttk.Button(actions, text="开始策略教练", style="Primary.TButton",
                                        command=lambda: self.prepare(True))
         self.start_button.pack(side="right")
         self.stop_button = ttk.Button(actions, text="停止运行", style="Stop.TButton", command=self.stop)
@@ -318,10 +318,10 @@ class DesktopUI(CombatUI):
                  font=(FONT, 10, "bold")).pack(anchor="w")
 
     def _floating_log(self):
-        self.overlay_width, self.overlay_height = 300, 245
+        self.overlay_width, self.overlay_height = 360, 410
         self.live_panel = tk.Toplevel(self.root)
         self.live_panel.withdraw()
-        self.live_panel.title("酒馆助手 · 实时日志")
+        self.live_panel.title("酒馆助手 · 策略建议")
         self.live_panel.geometry(f"{self.overlay_width}x{self.overlay_height}")
         self.live_panel.resizable(False, False)
         self.live_panel.configure(background=NAVY)
@@ -330,14 +330,17 @@ class DesktopUI(CombatUI):
         panel.pack(fill="both", expand=True, padx=8, pady=7)
         top = tk.Frame(panel, background=NAVY)
         top.pack(fill="x")
-        self.panel_mode = tk.StringVar(value="●  对局进行中")
+        self.panel_mode = tk.StringVar(value="●  教练 · 你来操作")
         tk.Label(top, textvariable=self.panel_mode, background=NAVY, foreground="#7fe2cc",
                  font=(FONT, 8, "bold")).pack(side="left")
         tk.Label(top, text="F8 停止 · 点击穿透", background=NAVY, foreground=SIDE_TEXT,
                  font=(FONT, 8)).pack(side="right")
         self.panel_status = tk.StringVar()
         tk.Label(panel, textvariable=self.panel_status, background=NAVY, foreground=WHITE,
-                 font=(FONT, 8), wraplength=275, justify="left", anchor="w", height=2).pack(fill="x", pady=4)
+                 font=(FONT, 9, "bold"), wraplength=335, justify="left", anchor="w", height=3).pack(fill="x", pady=4)
+        self.coach_detail = tk.StringVar(value="等待读取当前局面；不执行点击或拖拽。")
+        tk.Label(panel, textvariable=self.coach_detail, background=NAVY, foreground=SIDE_TEXT,
+                 font=(FONT, 8), wraplength=335, justify="left", anchor="nw", height=8).pack(fill="x")
         self.panel_odds = tk.StringVar(value="战斗胜率：等待本场模拟")
         tk.Label(panel, textvariable=self.panel_odds, background="#1d3549", foreground="#8ee0cf",
                  font=(FONT, 8), wraplength=265, justify="left", anchor="w", height=3, padx=5).pack(fill="x", pady=(0, 4))
@@ -349,6 +352,20 @@ class DesktopUI(CombatUI):
         self.panel_log.pack(fill="both", expand=True)
 
     def update_dashboard(self, api, live):
+        if live.get("coach_mode"):
+            advice = live.get("coach_advice") or {}
+            self.panel_mode.set("●  实时教练 · 你来操作" if live["active"] else "●  教练已停止")
+            if advice.get("valid"):
+                detail = ("原因：" + advice.get("reason", "") +
+                          "\n备选：" + (" / ".join(advice.get("alternatives", [])) or "暂无足够证据比较") +
+                          "\n随后：" + advice.get("next_condition", "重新分析") +
+                          "\n需核对：" + ("、".join(advice.get("uncertainty", [])) or "按可见信息推荐，不保证全局最优") +
+                          "\n观察时间：" + advice.get("observed_at", "")[-14:] +
+                          f" · 耗时 {advice.get('model_seconds', 0):.1f}s")
+            else:
+                detail = "当前没有有效建议。\n局面变化、切换窗口或建议过期后会重新分析。\n教练不执行鼠标输入、不自动开局。"
+            self.coach_detail.set(detail)
+            self.panel_status.set(advice.get("first") or live["status"])
         self.update_combat_tabs(live)
         self.engine_text.set(live.get("engine_status", "内置战斗计算等待阵容"))
         estimate = live.get("estimate") or "等待双方开战阵容 · 内置计算"
@@ -360,10 +377,10 @@ class DesktopUI(CombatUI):
         request_limit = api["limit"] if api.get("has_key") else (self.limit.get().strip() or "—")
         self.metric_calls.set(f"{api['calls']} / {request_limit}")
         self.metric_latency.set(f"{live['model_time']:.1f}" if live["model_time"] is not None else "—")
-        self.metric_actions.set(str(live["confirmed_actions"]))
+        self.metric_actions.set(str(live.get("coach_suggestions", 0) if live.get("coach_mode") else live["confirmed_actions"]))
         self.metric_fights.set(str(live["recorded_fights"]))
         self.token_text.set(f"Token  {api['input']:,} 入 / {api['output']:,} 出")
-        self.action_detail.set(f"未确认 {live['unresolved_actions']} 次")
+        self.action_detail.set("仅提供建议 · 你来操作" if live.get("coach_mode") else f"未确认 {live['unresolved_actions']} 次")
         self.plan_display.set(live["plan"] or "启动后显示当前阵容方向与行动计划")
         self.combat_display.set(live["estimate"] or
                                "购买、出牌等操作将通过后续画面确认；开战后记录对手阵容。")

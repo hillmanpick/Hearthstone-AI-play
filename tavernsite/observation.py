@@ -29,6 +29,18 @@ class ActionVerifier:
         if option.kind != "inspect":
             self.pending = (deepcopy(state), option, 0)
 
+    def confirmed_from_local_log(self, option):
+        """Resolve only the exact pending action after an observed entity-zone change."""
+        if self.pending is None:
+            return Verdict("none", "")
+        _, pending, _ = self.pending
+        if (pending.kind, pending.name, pending.from_slot, pending.to_slot) != \
+                (option.kind, option.name, option.from_slot, option.to_slot):
+            return Verdict("none", "")
+        self.pending = None
+        self.confirmed += 1
+        return Verdict("confirmed", "Power.log 已核对随从实体的区域迁移", pending)
+
     def observe(self, phase, after):
         if self.pending is None:
             return Verdict("none", "")
@@ -51,6 +63,9 @@ class ActionVerifier:
         gained_hand = hand_before is not None and hand_after is not None and bool(hand_after - hand_before)
         lost_hand = hand_before is not None and hand_after is not None and bool(hand_before - hand_after)
         board_changed = board_before is not None and board_after is not None and board_before != board_after
+        board_counts = zone_count(before, "board", 7), zone_count(after, "board", 7)
+        gained_board = None not in board_counts and board_counts[1] > board_counts[0]
+        lost_board = None not in board_counts and board_counts[1] < board_counts[0]
         hand_count = lambda state: zone_count(state, "hand", 10)
         counts = hand_count(before), hand_count(after)
         gained_hand |= None not in counts and counts[1] > counts[0]
@@ -64,10 +79,10 @@ class ActionVerifier:
         if kind == "buy":
             success = spent and (shop_removed or gained_hand or board_changed)
         elif kind in ("play", "magnetize"):
-            success = lost_hand and (board_changed or after.get("pending_choice") is True or
+            success = lost_hand and (gained_board or board_changed or after.get("pending_choice") is True or
                                     stats_changed)
         elif kind == "sell":
-            success = board_changed and bg is not None and ag is not None and ag > bg
+            success = (lost_board or board_changed) and bg is not None and ag is not None and ag > bg
         elif kind == "upgrade":
             bt, at = (int_field(state, "tier", 1, 7) for state in (before, after))
             success = bt is not None and at is not None and at > bt and spent
@@ -78,7 +93,8 @@ class ActionVerifier:
         elif kind in ("activate", "power", "spell"):
             counters_changed = any(before.get(key) is not None and after.get(key) is not None and before[key] != after[key]
                                    for key in ("hero_power", "activation_state", "counters", "missions"))
-            success = spent and (gained_hand or shop_removed or counters_changed or stats_changed or
+            resource_gain = bg is not None and ag is not None and ag > bg
+            success = (spent or resource_gain) and (gained_hand or shop_removed or counters_changed or stats_changed or
                                  kind == "spell" and lost_hand)
         elif kind == "position":
             sequence = lambda state: [str(unit.get("entity_id") or card_label(unit)).casefold() if isinstance(unit, dict)

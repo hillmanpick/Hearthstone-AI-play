@@ -155,6 +155,28 @@ def observed_minion(option):
                           "text": option.text, "tier": option.tier})
 
 
+def playable_from_hand(state, option):
+    """A fresh, free ordinary-minion drag needs no inferred turn or health."""
+    if (option.kind != "play" or option.cost != 0 or not option.available or
+            option.destination is None or zone_count(state, "board", 7) is None or
+            zone_count(state, "board", 7) >= 7):
+        return False
+    hand = state.get("hand")
+    observed = observed_minion(option)
+    if not isinstance(hand, list) or not observed or observed["kind"] != "minion":
+        return False
+    slots = [option.from_slot] if option.from_slot is not None else range(len(hand))
+    for slot in slots:
+        if not 0 <= slot < len(hand):
+            continue
+        unit = observed_card(anonymous_card(hand[slot], "hand", slot))
+        if unit and (unit["id"] == observed["id"] or option.anonymous and
+                     unit["kind"] == "minion" and
+                     (unit["atk"], unit["hp"]) == (observed["atk"], observed["hp"])):
+            return True
+    return False
+
+
 def safe_option(state, options, preference, reason):
     """Use only the fields needed for an observed action, never invented state."""
     if not isinstance(options, (list, tuple)):
@@ -176,11 +198,6 @@ def safe_option(state, options, preference, reason):
         if option.kind == "inspect" and option.cost == 0 and (seconds is None or seconds > 4):
             candidates.append((102, option))
             continue
-        if option.kind == "freeze" and option.cost == 0 and state.get("frozen") is False:
-            # If visual inspection did not produce a safe buy/play candidate,
-            # preserve the shop instead of idling until the recruit timer expires.
-            candidates.append((2, option))
-            continue
         support = observed_minion(option)
         if option.kind in ("power", "activate", "spell") or option.kind == "buy" and support and support["kind"] == "spell":
             if gold is None or board is None or hand is None:
@@ -190,7 +207,7 @@ def safe_option(state, options, preference, reason):
                 continue
             score = RecruitStrategy(preference).support_score(option, support, board,
                 (*hand, support) if option.kind == "buy" else hand, gold, health is not None and health <= 13,
-                shop_cards(state, options), tribe)
+                shop_cards(state, options), tribe, state=state)
             if score is not None:
                 candidates.append((score[0] if isinstance(score, tuple) else score, option))
             continue
@@ -198,32 +215,20 @@ def safe_option(state, options, preference, reason):
             card = observed_minion(option)
             if option.choice_type == "confirm":
                 candidates.append((120, option))
-            elif option.choice_type == "discover" and card:
-                candidates.append((115 + min(card["atk"] + card["hp"], 12), option))
+            elif option.choice_type == "discover" and option.available and option.cost == 0 and option.name:
+                # Hero powers and seasonal rewards are also discoveries; they
+                # need no minion stats or Gold/board OCR to accept a free choice.
+                candidates.append((115 + (min(card["atk"] + card["hp"], 12) if card else 0), option))
             continue
         if option.kind == "end":
             if seconds is not None and seconds <= 2:
                 candidates.append((1, option))
             continue
         if option.kind == "play":
-            card = observed_minion(option)
-            label = option.name.strip().casefold()
-            raw_hand = state.get("hand")
-            in_hand = isinstance(raw_hand, list) and any(
-                card_label(item) and (card_label(item).casefold() == label or
-                    card and unit and unit["id"] == card["id"])
-                for item, unit in zip(raw_hand, hand or ())
-            )
-            if not isinstance(raw_hand, list):
-                in_hand = option.available and hand_size is not None and hand_size > 0
-            if board_size is None:
-                missing.add("board_count（场上随从数）")
-            if not in_hand:
-                missing.add("hand/hand_count（当前手牌及数量）")
-            if card is None:
-                missing.add(f"{option.name or '手牌'} 的 card_kind/atk/hp（卡名未匹配）")
-            elif board_size is not None and board_size < 7 and card and in_hand and option.destination:
+            if playable_from_hand(state, option):
                 candidates.append((100, option))
+            elif board_size is None or board_size < 7:
+                missing.add("play 的实际手牌槽位、费用、随从身份与拖拽坐标")
             continue
         if option.kind == "buy":
             card = observed_minion(option)
@@ -536,6 +541,14 @@ class RecruitStrategy:
         self.inspection_turn = None
         self.inspections = 0
         self.pending_purchase = None
+        self.purchase_backlog = []
+
+    def begin_recruit(self):
+        """A visible combat-to-recruit transition resets per-round read limits."""
+        self.inspection_turn = None
+        self.inspections = 0
+        self.attempts.clear()
+        self.previous_state = None
 
     def sent(self, state, option):
         turn = state.get("turn")
@@ -547,11 +560,15 @@ class RecruitStrategy:
             bought = observed_minion(option)
             hand = cards(state.get("hand")) if isinstance(state, dict) else None
             if bought and bought["kind"] == "minion":
-                self.pending_purchase = {
+                purchase = {
                     "id": bought["id"], "atk": bought["atk"], "hp": bought["hp"],
                     "hand_slot": len(hand) if hand is not None else None,
-                    "age": 0,
+                    "age": 0, "anonymous": option.anonymous,
                 }
+                if self.pending_purchase is None:
+                    self.pending_purchase = purchase
+                else:
+                    self.purchase_backlog.append(purchase)
         fingerprint = self.fingerprint(state)
         if fingerprint != self.previous_state:
             self.previous_state = fingerprint
@@ -569,12 +586,13 @@ class RecruitStrategy:
         if not played or board is None:
             return
         on_board = any(unit and unit["kind"] == "minion" and (
-            unit["id"] == target["id"] or
+            unit["id"] == target["id"] or target.get("anonymous") and
             unit["atk"] == target["atk"] and unit["hp"] == target["hp"]
         ) for unit in board)
         if on_board and (played["id"] == target["id"] or
+                         target.get("anonymous") and
                          played["atk"] == target["atk"] and played["hp"] == target["hp"]):
-            self.pending_purchase = None
+            self.pending_purchase = self.purchase_backlog.pop(0) if self.purchase_backlog else None
 
     @staticmethod
     def action_key(option):
@@ -621,6 +639,15 @@ class RecruitStrategy:
         self.projections = projections or {}
         self.turn_plans = turn_plans or {}
         if isinstance(state, dict):
+            free_choices = tuple(option for option in options
+                                 if option.kind == "choice" and option.available and option.cost == 0
+                                 and option.name and option.choice_type in ("discover", "confirm"))
+            if free_choices:
+                suggested = next((option for option in free_choices if advice is not None and
+                                  option.observation_id == advice.option_id), None)
+                if suggested is not None:
+                    return suggested, "优先完成当前免费发现：" + suggested.name
+                return safe_option(state, free_choices, self.preference, "完成当前免费发现")
             observed_options = options
             inspection_limit = 1 if zone_count(state, "board", 7) == 0 else 2
             if state.get("turn") == self.inspection_turn and self.inspections >= inspection_limit:
@@ -653,29 +680,28 @@ class RecruitStrategy:
         seconds = int_field(state, "seconds", 0, 120)
         if (own is None or len(own) > 7 or hand is None or None in (health, tier, gold, turn)
                 or zone_count(state, "board", 7) != len(own) or zone_count(state, "hand", 10) != len(hand)):
-            if self.pending_purchase:
-                return None, "刚购买的随从还未确认在场上；请重读手牌并给出该牌play拖拽坐标"
             return safe_option(state, options, self.preference, "局面关键数据未读全")
         if turn < self.last_turn:
             return None, "回合信息早于已确认局面，重新观察"
         pending_slot = None
         if self.pending_purchase:
             target = self.pending_purchase
-            if target["hand_slot"] is not None and target["hand_slot"] < len(hand):
+            exact = [slot for slot, candidate in enumerate(hand) if candidate and candidate["id"] == target["id"]]
+            if len(exact) == 1:
+                pending_slot = exact[0]
+            if pending_slot is None and target.get("anonymous") and target["hand_slot"] is not None and target["hand_slot"] < len(hand):
                 candidate = hand[target["hand_slot"]]
                 if candidate and candidate["kind"] == "minion" and (
                         candidate["id"] == target["id"] or
                         candidate["atk"] == target["atk"] and candidate["hp"] == target["hp"]):
                     pending_slot = target["hand_slot"]
-            if pending_slot is None:
+            if pending_slot is None and target.get("anonymous"):
                 matches = [slot for slot, candidate in enumerate(hand) if candidate and
                            candidate["kind"] == "minion" and candidate["atk"] == target["atk"] and
                            candidate["hp"] == target["hp"]]
                 if len(matches) == 1:
                     pending_slot = matches[0]
             target["age"] += 1
-            if pending_slot is None and target["age"] > 3:
-                self.pending_purchase = None
         self.last_turn = turn
         seen = [card for card in (*own, *hand) if card and card["kind"] == "minion"]
         shop = shop_cards(state, options)
@@ -723,44 +749,20 @@ class RecruitStrategy:
                 self.reasons[option] = " · ".join(filter(None, (self.reasons.get(option), projection.summary)))
             if score is not None:
                 scored.append((score, option))
-        # A minion bought on the last decision is an explicit board-building
-        # commitment. Play it as soon as a fresh frame provides valid drag
-        # coordinates. If the board is full, sell the weakest non-engine body
-        # first, then observe again and play the held minion.
+        # Buying does not justify an illegal play or destroying a better board.
+        # Finish a known free play first; full-board sales retain normal evidence checks.
         if pending_slot is not None:
             pending_plays = [option for option in options if option.kind == "play" and
-                             (option.from_slot == pending_slot or
+                             playable_from_hand(state, option) and
+                             (option.from_slot == pending_slot or option.from_slot is None and
                               (played := observed_minion(option)) is not None and
-                              played["atk"] == self.pending_purchase["atk"] and
-                              played["hp"] == self.pending_purchase["hp"])]
+                              played["id"] == hand[pending_slot]["id"])]
             if pending_plays:
                 option = pending_plays[0]
                 self.last_ranked = (("play", option.name, 140),) + self.last_ranked[:3]
                 return option, f"{self.plan.summary} · 先将刚购买的随从从手牌拖上场"
             if len(own) < 7:
                 return None, "刚购买的随从已在手牌；请补读该随从play候选的手牌坐标和场上落点"
-            if len(own) >= 7:
-                target_card = hand[pending_slot]
-                sellable = []
-                for option in options:
-                    if option.kind != "sell" or option.from_slot is None or option.from_slot >= len(own):
-                        continue
-                    candidate = own[option.from_slot]
-                    if candidate is None:
-                        continue
-                    protected = bool(engines(candidate)) or any(
-                        combo_events(candidate, ally) or combo_events(ally, candidate)
-                        for ally in own if ally and ally is not candidate)
-                    body = candidate["atk"] + candidate["hp"]
-                    incoming = target_card["atk"] + target_card["hp"]
-                    value = body + (40 if protected else 0)
-                    sellable.append((value, option))
-                if sellable:
-                    value, option = min(sellable, key=lambda item: item[0])
-                    if value < target_card["atk"] + target_card["hp"] + 40:
-                        self.last_ranked = (("sell", option.name, 120),) + self.last_ranked[:3]
-                        return option, f"{self.plan.summary} · 为刚购买的随从腾出场位，再复查后上场"
-                return None, "刚购买的随从在手牌但场上已满；请读取可替换随从并列出拖到鲍勃的sell候选"
         if not scored:
             self.last_ranked = ()
             return safe_option(state, options, tribe, f"{self.plan.summary} · 策略未评分")
@@ -775,6 +777,13 @@ class RecruitStrategy:
         ranked = sorted(scored, key=lambda item: item[0], reverse=True)[:4]
         self.last_ranked = tuple((option.kind, option.name, score) for score, option in ranked)
         _, option = max(scored, key=lambda item: item[0])
+        if option.kind == "end" and (seconds is None or seconds > 2):
+            power = state.get("hero_power")
+            if (isinstance(power, dict) and power.get("available") is True and
+                    power.get("uses_remaining") != 0 and "hero_power" not in state.get("stale_fields", []) and
+                    int_field(power, "cost", 0, 30) is not None and power["cost"] <= gold and
+                    not any(move.kind == "power" for move in options)):
+                return None, "结束前发现尚未枚举的可用英雄技能；请补读技能效果、按钮及目标，先比较本回合收益"
         if option.kind in ("refresh", "end") and (seconds is None or seconds > 4):
             unread_active = [unit for unit in own if unit and re.search(r"activate|发动|激活", text_of(unit))
                              and not any(move.kind == "activate" and (observed_minion(move) or {}).get("id") == unit["id"] for move in options)]
@@ -813,11 +822,7 @@ class RecruitStrategy:
                 return None
             return 80 if mode == "升本" else 23 if not critical and (int_field(state, "tier", 1, 7) or 7) < 6 else None
         if kind == "play":
-            return 96 if card and card["kind"] == "minion" and len(board) < 7 and (
-                any(unit and unit["id"] == card["id"] for unit in hand) or
-                any(card_label(item) and card_label(item).casefold() == option.name.casefold()
-                    for item in state.get("hand", ()))
-            ) else None
+            return 96 if playable_from_hand(state, option) else None
         if kind == "magnetize":
             target = board[option.to_slot] if option.to_slot is not None and option.to_slot < len(board) else None
             if (not card or not same_card(card, hand) or option.destination is None or
@@ -826,7 +831,7 @@ class RecruitStrategy:
                 return None
             return 94 + min(12, (card["atk"] + card["hp"]) // 4)
         if kind in ("power", "spell", "activate"):
-            result = self.support_score(option, card, board, hand, gold, critical, shop, tribe)
+            result = self.support_score(option, card, board, hand, gold, critical, shop, tribe, state=state)
             if isinstance(result, tuple):
                 self.reasons[option] = result[1]
                 return result[0]
@@ -881,12 +886,19 @@ class RecruitStrategy:
                 return 24
         return None
 
-    def support_score(self, option, card, board, hand, gold, critical, shop=None, tribe="Auto"):
+    def support_score(self, option, card, board, hand, gold, critical, shop=None, tribe="Auto", state=None):
         if not card or option.cost is None or option.cost > gold:
             return None
         kind = option.kind
         if kind == "power" and card["kind"] != "hero_power":
             return None
+        if kind == "power" and isinstance(state, dict):
+            power = state.get("hero_power")
+            if "hero_power" in state.get("stale_fields", []):
+                return None
+            if isinstance(power, dict) and (power.get("available") is False or
+                    power.get("uses_remaining") == 0):
+                return None
         if kind == "spell" and (card["kind"] != "spell" or not same_card(card, hand)):
             return None
         if kind == "activate" and (not same_card(card, board) or not re.search(r"activate|发动|激活", text_of(card))):

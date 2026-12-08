@@ -23,10 +23,12 @@ class PowerLog:
         self.entities = {}
         self.entity = None
         self.caught_up = True
+        self.game_epoch = 0
 
     def reset(self):
         self.entities.clear()
         self.entity = None
+        self.game_epoch += 1
 
     @staticmethod
     def entity_id(value):
@@ -117,20 +119,95 @@ class PowerLog:
         return matches[0] if len(matches) == 1 else {}
 
     def visible_board(self, visible_ids):
-        """Bind only a unique board already visible; never expose hidden enemy hand."""
+        """Compatibility wrapper for the visible-play-zone reconciliation."""
+        return self.visible_zone(visible_ids, "PLAY")
+
+    def action_snapshot(self):
+        """Cheap immutable entity-zone checkpoint taken immediately before input."""
         if not self.caught_up:
+            return None
+        result = {}
+        for entity, item in self.entities.items():
+            try:
+                if item.get("CARDTYPE") != "MINION" or not item.get("card"):
+                    continue
+                result[entity] = {"card": item["card"], "zone": item["ZONE"],
+                                  "controller": int(item["CONTROLLER"]),
+                                  "position": int(item["ZONE_POSITION"])}
+            except (KeyError, ValueError):
+                continue
+        return {"epoch": self.game_epoch, "entities": result}
+
+    def confirm_transition(self, before, kind, card_id=None, slot=None, source_entity=None):
+        """Confirm a card-zone move from fresh log deltas; never infer from mouse send."""
+        if (not isinstance(before, dict) or not self.caught_up or
+                before.get("epoch") != self.game_epoch or not isinstance(card_id, str) or not card_id):
+            return False
+        after = self.action_snapshot()
+        if after is None:
+            return False
+        transition = {"buy": ("SHOP", {"HAND"}),
+                      "play": ("HAND", {"PLAY"}),
+                      "magnetize": ("HAND", {"PLAY"}),
+                      "sell": ("PLAY", {"GRAVEYARD", "REMOVEDFROMGAME"})}.get(kind)
+        if not transition:
+            return False
+        source_zone, target_zones = transition
+        positions = set()
+        if type(slot) is int and slot >= 0:
+            positions.add(slot + 1)
+        sources = before.get("entities")
+        if not isinstance(sources, dict):
+            return False
+        # Real BG shops commonly use Bob's PLAY zone. Only an entity explicitly
+        # matched to the visible shop may be interpreted as that source zone.
+        source_zones = {source_zone}
+        if kind == "buy" and type(source_entity) is int:
+            source_zones.add("PLAY")
+        candidates = [(entity, item) for entity, item in sources.items()
+                      if item["zone"] in source_zones and item["card"] == card_id
+                      and (not positions or item["position"] in positions)
+                      and (source_entity is None or entity == source_entity)]
+        if len(candidates) != 1:
+            return False
+        entity, old = candidates[0]
+        new = after["entities"].get(entity)
+        if not new or new["card"] != old["card"] or new["zone"] not in target_zones:
+            return False
+        return kind == "buy" or old["controller"] == new["controller"]
+
+    def visible_zone(self, visible_ids, zone):
+        """Reconcile only a uniquely matching, already-visible minion zone.
+
+        The screenshot remains the authority for which cards are visible. Log data
+        can enrich their exact entities/stats only when one controller's complete
+        ordered zone matches the observed IDs; incomplete/stale/ambiguous logs are
+        deliberately ignored.
+        """
+        if zone not in {"PLAY", "HAND", "SHOP"} or not self.caught_up:
+            return None
+        if not isinstance(visible_ids, list) or not visible_ids or any(
+                not isinstance(card, str) or not card for card in visible_ids):
             return None
         groups = {}
         for entity, item in self.entities.items():
-            if item.get("ZONE") != "PLAY" or item.get("CARDTYPE") != "MINION":
+            physical_zones = {"SHOP", "PLAY"} if zone == "SHOP" else {zone}
+            if item.get("ZONE") not in physical_zones or item.get("CARDTYPE") != "MINION":
                 continue
             try:
                 owner, position = int(item["CONTROLLER"]), int(item["ZONE_POSITION"])
             except (ValueError, KeyError):
                 continue
-            groups.setdefault(owner, []).append((position, entity, item))
+            if position <= 0:
+                continue
+            groups.setdefault((owner, item["ZONE"]), []).append((position, entity, item))
         matches = [sorted(group) for group in groups.values()
-                   if [item.get("card") for _, _, item in sorted(group)] == visible_ids]
+                   if len(group) == len(visible_ids) and len({p for p, _, _ in group}) == len(group)
+                   and [item.get("card") for _, _, item in sorted(group)] == visible_ids]
+        if zone == "SHOP":
+            explicit = [group for group in matches if all(item["ZONE"] == "SHOP" for _, _, item in group)]
+            if explicit:
+                matches = explicit
         if len(matches) != 1:
             return None
         rows = []
@@ -142,7 +219,8 @@ class PowerLog:
                              "keywords": [tag for tag in ("TAUNT", "DIVINE_SHIELD", "REBORN", "WINDFURY", "VENOMOUS", "BACON_RESILIENT") if item.get(tag) == "1"],
                              # Raw script counters have no universal semantic mapping.
                              "log_counters": {tag: value for tag, value in item.items() if tag.startswith("SCRIPT_DATA_NUM_")},
-                             "source": "matched_power_log"})
+                             "source": "matched_power_log", "zone": item["ZONE"],
+                             "controller": int(item["CONTROLLER"])})
             except (ValueError, KeyError):
                 return None
         return rows

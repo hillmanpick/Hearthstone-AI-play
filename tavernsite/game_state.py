@@ -39,18 +39,29 @@ def enrich_state(raw, powerlog=None):
             item.setdefault("card_kind", unit["kind"])
             result.append(item)
         state[zone] = result
-    if powerlog and isinstance(state.get("board"), list):
-        board = state["board"]
-        ids = [value.get("id") if isinstance(value, dict) else None for value in board]
-        matched = powerlog.visible_board(ids) if ids and all(ids) else None
-        if matched:
-            for item, live in zip(board, matched):
+    matched_zones = []
+    if powerlog:
+        for zone in ("board", "hand", "shop"):
+            visible = state.get(zone)
+            if not isinstance(visible, list):
+                continue
+            ids = [value.get("id") if isinstance(value, dict) else None for value in visible]
+            # Empty/unread zones and partially identified zones are not evidence.
+            # A unique exact match prevents stale or hidden log entities being merged.
+            log_zone = "PLAY" if zone == "board" else zone.upper()
+            matched = powerlog.visible_zone(ids, log_zone) \
+                if ids and all(isinstance(card_id, str) and card_id for card_id in ids) else None
+            if not matched or len(matched) != len(visible):
+                continue
+            for item, live in zip(visible, matched):
                 if live["atk"] >= 0 and live["hp"] > 0:
                     item.update(live)
                     item["stats_source"] = "matched_power_log"
+            matched_zones.append(zone)
     state["observation_sources"] = {"screen": True,
         "matched_log": bool(any(isinstance(unit, dict) and unit.get("stats_source") == "matched_power_log"
-                                for unit in state.get("board", []) or [])),
+                                for zone in ("board", "hand", "shop") for unit in state.get(zone, []) or [])),
+        "matched_log_zones": matched_zones,
         "log_caught_up": powerlog.caught_up if powerlog else None}
     return state
 

@@ -15,10 +15,16 @@ from .api_protocols import base_url, headers as auth_headers, model_ids, normali
 
 
 class RetryableVisionError(ValueError):
-    pass
+    """Safe request failure metadata for retry and local match diagnostics."""
+    def __init__(self, message, *, category="request_failed", stage="response", elapsed_seconds=None):
+        super().__init__(message)
+        self.category = category
+        self.stage = stage
+        self.elapsed_seconds = elapsed_seconds
 
 
 _LOW_REASONING_SUPPORT = {}
+_STREAM_SUPPORT = {}
 
 
 def relay_base(value):
@@ -176,7 +182,8 @@ def parse_move(reply, allow_queue):
     try:
         data = json.loads(content)
     except json.JSONDecodeError:
-        raise RetryableVisionError("视觉模型回包不是完整 JSON。") from None
+        raise RetryableVisionError("视觉模型回包不是完整 JSON。", category="invalid_action_json",
+                                   stage="action_parse") from None
     try:
         phase, action = data["phase"], data["action"]
         if phase not in ("home", "lobby", "queue", "choose", "recruit", "combat", "result", "unknown"):
@@ -242,7 +249,8 @@ def parse_move(reply, allow_queue):
                     rank, rating, choice, follow_up, info if isinstance(info, dict) else {},
                     state if isinstance(state, dict) else {}, options, read_advice(data.get("tactics"), options), diagnostics)
     except (AttributeError, TypeError, ValueError, IndexError, KeyError):
-        raise RetryableVisionError("视觉模型返回的动作格式无效。") from None
+        raise RetryableVisionError("视觉模型返回的动作格式无效。", category="invalid_action_format",
+                                   stage="action_parse") from None
 
 
 def read_point(value, bottom):
@@ -253,31 +261,63 @@ def read_point(value, bottom):
     return tuple(value)
 
 
-def request_move(endpoint, image, goal, recent_actions, allow_queue, opponent_memory="", estimate="", plan="", recovery="", rules=""):
+def request_move(endpoint, image, goal, recent_actions, allow_queue, opponent_memory="", estimate="", plan="", recovery="", rules="", scope="full", timeout_seconds=25):
     from .catalog import status as catalog_status
     data_url = "data:image/jpeg;base64," + base64.b64encode(image).decode("ascii")
-    from .vision_prompt import INSTRUCTIONS
-    instructions = INSTRUCTIONS
+    from .vision_prompt import FAST_INSTRUCTIONS, INSTRUCTIONS, HAND_INSTRUCTIONS, PHASE_INSTRUCTIONS, COACH_INSTRUCTIONS
+    hand_scope = scope == "hand"
+    coach_scope = scope == "coach"
+    fast_scope = scope in ("fast", "coach")
+    phase_scope = scope == "phase"
+    instructions = (COACH_INSTRUCTIONS if coach_scope else PHASE_INSTRUCTIONS if phase_scope else HAND_INSTRUCTIONS if hand_scope else
+                    FAST_INSTRUCTIONS if fast_scope else INSTRUCTIONS)
     if not allow_queue:
         instructions += "若画面是主菜单或大厅，必须返回 wait。"
-    context = f"当前目标：{goal}。最近发出的操作：{recent_actions}"
-    version = catalog_status()
-    context += "\n版本核对：" + version["text"]
-    if not version["simulation_compatible"]:
+    context = ("仅判断新截图阶段与可见招募倒计时。" if phase_scope else
+               f"新截图手牌复核；最近操作：{recent_actions[-2:]}。" if hand_scope else
+               f"当前画面；最近操作：{recent_actions[-2:]}。" if fast_scope else
+               f"当前目标：{goal}。最近发出的操作：{recent_actions}")
+    version = catalog_status() if not hand_scope and not fast_scope and not phase_scope else None
+    if version:
+        context += "\n版本核对：" + version["text"]
+    if version and not version["simulation_compatible"]:
         context += "。旧机制引擎未兼容当前牌库，不要引用旧版胜率。新牌的使命、坚韧等规则要按实际牌面识别，未知效果先列 inspect 读牌，不按旧赛季效果猜测。"
-    if opponent_memory:
+    if opponent_memory and not hand_scope and not fast_scope and not phase_scope:
         context += f"\n对手历史阵容（可能已变化）：\n{opponent_memory}"
-    if estimate:
+    if estimate and not hand_scope and not fast_scope and not phase_scope:
         context += f"\n上次本地估算（只在双方阵容未变时适用）：{estimate}"
-    if plan:
+    if plan and not hand_scope and not fast_scope and not phase_scope:
         context += f"\n当前策略：{plan}"
-    if recovery:
-        context += f"\n上次未能执行，需要重点补读：{recovery}。请重新查看本帧，补齐必要字段，并枚举所有能买或能出的随从。"
-    if rules:
+    if recovery and not phase_scope:
+        context += (f"\n仅供核对的上次输入：{recovery[:250]}。必须以新截图确认。" if hand_scope else
+                    f"\n补读本帧未识别字段：{recovery[:250]}。先返回能执行的基础候选。" if fast_scope else
+                    f"\n上次未能执行，需要重点补读：{recovery}。请重新查看本帧，补齐必要字段，并枚举所有能买或能出的随从。")
+    if rules and not hand_scope and not fast_scope and not phase_scope:
         context += "\n上次观察到的牌面、增益和计数（本帧优先，标为 stale 的字段需重读）：" + rules
-    reply = request_image(endpoint, data_url, instructions, context)
+    request_started = monotonic()
+    reply = request_image(endpoint, data_url, instructions, context, timeout_seconds=timeout_seconds,
+                          output_tokens=1800 if coach_scope else 384 if phase_scope else 1200 if fast_scope else 900 if hand_scope else None)
     content = reply["choices"][0]["message"]["content"]
-    move = parse_move(content, allow_queue)
+    try:
+        move = parse_move(content, allow_queue)
+    except RetryableVisionError as exc:
+        exc.elapsed_seconds = round(monotonic() - request_started, 3)
+        raise
+    if phase_scope:
+        # A recovery observation never authorizes another old-turn input,
+        # including a malicious or accidental top-level click from the model.
+        move = replace(move, action="done" if move.phase == "result" and move.action == "done" else "wait",
+                       point=None, destination=None, choice=None, options=(), advice=None,
+                       follow_up=None, board_info={})
+    if hand_scope:
+        # Enforce the narrow action contract locally even if the model supplies
+        # extra buttons. The short observation cannot authorize a purchase/sale,
+        # reroll, end-turn, hero power, or any paid operation.
+        move = replace(move, options=tuple(option for option in move.options
+                        if option.kind in {"play", "spell", "magnetize", "choice"}
+                        and option.cost == 0), advice=None, follow_up=None)
+        if move.action != "done":
+            move = replace(move, action="wait", point=None, destination=None, choice=None)
     usage = reply.get("usage")
     usage = usage if isinstance(usage, dict) else {}
     tokens = tuple(usage.get(field, 0) for field in ("prompt_tokens", "completion_tokens"))
@@ -304,26 +344,55 @@ def test_vision(endpoint):
         raise ValueError("图片测试未通过，模型未识别测试图。")
 
 
-def request_image(endpoint, data_url, instructions, context):
+def request_image(endpoint, data_url, instructions, context, timeout_seconds=25, output_tokens=None):
     headers = auth_headers(endpoint)
     # The live loop requires a compact action JSON, not a prose analysis. Bound
     # generated tokens to reduce relay latency while leaving room for all options.
-    vision_endpoint = replace(endpoint, max_tokens=min(endpoint.max_tokens, 1400))
+    # A full 7-board/10-hand observation plus coordinates exceeds 1400 tokens,
+    # but 3000 leaves room without asking the relay for a needlessly large reply.
+    token_cap = 3000 if output_tokens is None else max(256, min(3000, int(output_tokens)))
+    vision_endpoint = replace(endpoint, max_tokens=min(max(endpoint.max_tokens, token_cap), token_cap))
     support_key = (endpoint.url, endpoint.model, endpoint.protocol)
     use_low_reasoning = endpoint.protocol in ("chat", "responses") and _LOW_REASONING_SUPPORT.get(support_key, True)
+    use_stream = endpoint.protocol == "chat" and _STREAM_SUPPORT.get(support_key, True)
     body = request_body(vision_endpoint, instructions, context, data_url,
                         reasoning_effort="low" if use_low_reasoning else None)
+    if use_stream:
+        body["stream"] = True
     started = monotonic()
-    stage = "等待连接/响应头"
     try:
-        for attempt in range(2):
+        budget = max(.1, min(25.0, float(timeout_seconds)))
+    except (TypeError, ValueError):
+        budget = 25.0
+    expires = started + budget
+    stage = "等待连接/响应头"
+    reply = None
+    try:
+        for attempt in range(3):
+            remaining_budget = expires - monotonic()
+            if remaining_budget <= 0:
+                raise RetryableVisionError(
+                    f"视觉请求达到本回合安全截止（预算 {budget:.1f} 秒）。",
+                    category="turn_deadline", stage="request_budget",
+                    elapsed_seconds=round(monotonic() - started, 3))
             request = Request(endpoint.url, json.dumps(body, ensure_ascii=False).encode("utf-8"), headers)
             try:
-                with build_opener(NoRedirect()).open(request, timeout=25) as response:
-                    stage = "读取响应体"
-                    output = response.read(1_000_001)
+                with build_opener(NoRedirect()).open(request, timeout=min(25.0, remaining_budget)) as response:
+                    if use_stream:
+                        stage = "读取流式首块"
+                        reply = read_chat_stream(response, 1_000_000, started, deadline=expires)
+                    else:
+                        stage = "读取响应体"
+                        output = response.read(1_000_001)
+                if monotonic() >= expires:
+                    raise RetryableVisionError(
+                        f"完整回复超过本回合安全截止（预算 {budget:.1f} 秒），已丢弃回复。",
+                        category="turn_deadline", stage="response_budget",
+                        elapsed_seconds=round(monotonic() - started, 3))
                 if use_low_reasoning and ("reasoning_effort" in body or "reasoning" in body):
                     _LOW_REASONING_SUPPORT[support_key] = True
+                if use_stream:
+                    _STREAM_SUPPORT[support_key] = True
                 break
             except HTTPError as exc:
                 status = exc.code
@@ -334,30 +403,116 @@ def request_image(endpoint, data_url, instructions, context):
                 if attempt == 0 and use_low_reasoning and status == 400 and unsupported:
                     _LOW_REASONING_SUPPORT[support_key] = False
                     body = request_body(vision_endpoint, instructions, context, data_url)
+                    if use_stream:
+                        body["stream"] = True
+                    continue
+                stream_unsupported = any(token in error_body for token in
+                                         ("streaming not supported", "stream is not supported",
+                                          "unsupported stream", "stream must be false"))
+                if use_stream and status == 400 and stream_unsupported:
+                    _STREAM_SUPPORT[support_key] = False
+                    use_stream = False
+                    body["stream"] = False
                     continue
                 if status in (408, 425, 429) or 500 <= status <= 599:
-                    raise RetryableVisionError(f"视觉接口暂时不可用（HTTP {status}）。") from None
+                    raise RetryableVisionError(f"视觉接口暂时不可用（HTTP {status}）。",
+                                               category=f"http_{status}", stage="response_headers",
+                                               elapsed_seconds=round(monotonic() - started, 3)) from None
                 hint = {400: "核对模型和图片输入参数", 401: "核对 API Key",
                         403: "核对中转站权限", 404: "核对地址和模型 ID"}.get(status, "核对中转站配置")
                 raise ValueError(f"视觉接口 HTTP {status}。{hint}。") from None
     except TimeoutError:
-        raise RetryableVisionError(f"视觉接口超时：{stage}，已用 {monotonic() - started:.1f} 秒；单次网络等待上限25秒。") from None
+        elapsed = round(monotonic() - started, 3)
+        timeout_stage = "response_headers" if stage == "等待连接/响应头" else "response_body"
+        deadline_limited = budget < 25.0 and elapsed >= budget * .85
+        category = "turn_deadline" if deadline_limited else "timeout"
+        raise RetryableVisionError(f"视觉接口超时：{stage}，已用 {elapsed:.1f} 秒；本请求预算 {budget:.1f} 秒。",
+                                   category=category, stage=timeout_stage,
+                                   elapsed_seconds=elapsed) from None
     except (URLError, OSError) as exc:
         reason = getattr(exc, "reason", exc)
         label = f"超时：{stage}，已用 {monotonic() - started:.1f} 秒" if isinstance(reason, TimeoutError) else "网络连接失败"
-        raise RetryableVisionError(f"视觉接口{label}。") from None
-    if len(output) > 1_000_000:
-        raise ValueError("视觉接口响应过大。")
+        elapsed = round(monotonic() - started, 3)
+        deadline_limited = isinstance(reason, TimeoutError) and budget < 25.0 and elapsed >= budget * .85
+        category = "turn_deadline" if deadline_limited else "timeout" if isinstance(reason, TimeoutError) else "network_error"
+        failure_stage = "response_headers" if stage == "等待连接/响应头" else "response_body"
+        raise RetryableVisionError(f"视觉接口{label}。", category=category,
+                                   stage=failure_stage, elapsed_seconds=elapsed) from None
     try:
-        reply = normalize_reply(json.loads(output), endpoint.protocol)
+        if reply is None:
+            if len(output) > 1_000_000:
+                raise ValueError("视觉接口响应过大。")
+            reply = normalize_reply(json.loads(output), endpoint.protocol)
         choice = reply["choices"][0]
         if choice.get("finish_reason") == "length":
-            raise RetryableVisionError("视觉模型回包被输出上限截断。")
+            raise RetryableVisionError("视觉模型回包被输出上限截断。", category="output_truncated",
+                                       stage="response_parse", elapsed_seconds=round(monotonic() - started, 3))
         content = choice["message"]["content"]
     except RetryableVisionError:
         raise
     except (ValueError, TypeError, KeyError, IndexError, AttributeError):
-        raise RetryableVisionError("视觉接口没有返回可用文本。") from None
+        raise RetryableVisionError("视觉接口没有返回可用文本。", category="invalid_response",
+                                   stage="response_parse", elapsed_seconds=round(monotonic() - started, 3)) from None
     if not isinstance(content, str) or not content.strip():
-        raise RetryableVisionError("视觉接口没有返回可用文本。")
+        raise RetryableVisionError("视觉接口没有返回可用文本。", category="empty_response",
+                                   stage="response_parse", elapsed_seconds=round(monotonic() - started, 3))
     return reply
+
+
+def read_chat_stream(response, byte_limit, started, deadline=None):
+    """Collect a bounded OpenAI-compatible SSE reply; never act on a partial JSON."""
+    content = []
+    received = 0
+    finish_reason = None
+    usage = {}
+    try:
+        while True:
+            if deadline is not None and monotonic() >= deadline:
+                raise RetryableVisionError("流式回复达到本回合安全截止。", category="turn_deadline",
+                                           stage="stream_deadline",
+                                           elapsed_seconds=round(monotonic() - started, 3))
+            line = response.readline()
+            if not line:
+                break
+            received += len(line)
+            if received > byte_limit:
+                raise RetryableVisionError("视觉接口响应过大。", category="response_too_large",
+                                           stage="stream_read", elapsed_seconds=round(monotonic() - started, 3))
+            if not line.startswith(b"data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == b"[DONE]":
+                break
+            if not payload:
+                continue
+            try:
+                event = json.loads(payload)
+            except (ValueError, TypeError):
+                raise RetryableVisionError("视觉接口流式回包格式无效。", category="invalid_stream",
+                                           stage="stream_parse", elapsed_seconds=round(monotonic() - started, 3)) from None
+            usage = event.get("usage") or usage
+            choices = event.get("choices") or []
+            if not choices:
+                continue
+            choice = choices[0]
+            finish_reason = choice.get("finish_reason") or finish_reason
+            delta = choice.get("delta") or {}
+            piece = delta.get("content")
+            if isinstance(piece, str):
+                content.append(piece)
+            elif isinstance(piece, list):
+                content.extend(item["text"] for item in piece
+                               if isinstance(item, dict) and isinstance(item.get("text"), str))
+    except RetryableVisionError:
+        raise
+    except (TimeoutError, OSError) as exc:
+        elapsed = round(monotonic() - started, 3)
+        raise RetryableVisionError(f"视觉接口流式读取超时，已用 {elapsed:.1f} 秒。",
+                                   category="timeout", stage="stream_read",
+                                   elapsed_seconds=elapsed) from None
+    text = "".join(content)
+    if not text.strip():
+        raise RetryableVisionError("视觉接口流式回包没有可用文本。", category="empty_stream",
+                                   stage="stream_parse", elapsed_seconds=round(monotonic() - started, 3))
+    return {"choices": [{"message": {"content": text}, "finish_reason": finish_reason}],
+            "usage": usage}

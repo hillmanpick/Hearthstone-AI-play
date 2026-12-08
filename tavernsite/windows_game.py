@@ -203,6 +203,22 @@ def focus_hearthstone():
     return hwnd
 
 
+def find_hearthstone_window():
+    """Locate one game window without activation, resize, restore or input."""
+    if os.name != "nt":
+        raise WindowUnavailable("实时教练需要 Windows。")
+    windows = []
+    @enum_callback
+    def collect(hwnd, _):
+        if user32.IsWindowVisible(hwnd) and is_hearthstone(hwnd):
+            windows.append(hwnd)
+        return True
+    user32.EnumWindows(collect, 0)
+    if len(windows) != 1:
+        raise WindowUnavailable("请先打开一个炉石客户端；教练不会自动启动游戏。")
+    return windows[0]
+
+
 def show_live_log(window, game, width, height):
     hwnd = user32.GetAncestor(window, 2)
     style = user32.GetWindowLongW(hwnd, -20)
@@ -320,7 +336,8 @@ def action_target_changed(before, after, x, y):
 
 
 class WindowsGame:
-    def __init__(self, log_window=None):
+    def __init__(self, log_window=None, *, read_only=False):
+        self.read_only = read_only
         self.log_panel = log_window
         self.last_rejection = ""
         if os.name == "nt":
@@ -339,7 +356,9 @@ class WindowsGame:
         thumbnail = frame.copy()
         thumbnail.thumbnail((1360, 900), Image.Resampling.LANCZOS)
         buffer = io.BytesIO()
-        thumbnail.save(buffer, "JPEG", quality=86)
+        # Keep card art/positions legible while cutting image bytes sent to the
+        # vision relay; high-quality desktop JPEG wastes bandwidth on the board.
+        thumbnail.save(buffer, "JPEG", quality=78)
         return identity, frame, buffer.getvalue()
 
     def frame(self, identity):
@@ -352,6 +371,9 @@ class WindowsGame:
         return cover_live_log(frame, box, window_bounds(self.log_panel))
 
     def play_bought_minion(self, identity, before, move):
+        if self.read_only:
+            self.last_rejection = "教练模式禁止输入"
+            return False
         if not move.follow_up or hearthstone_foreground() != identity:
             return False
         source, destination = move.follow_up
@@ -365,8 +387,39 @@ class WindowsGame:
                 return self.act(identity, fresh, follow_up)
         return False
 
+    def check_drag_transition(self, identity, before, move):
+        """Return unchanged only after two stable target-zone samples; never click."""
+        if move.action != "drag" or not move.destination or hearthstone_foreground() != identity:
+            return "unavailable", None
+        left, top, right, bottom = identity[1]
+        def local(point):
+            x = round(point[0] * (right - left) / 1000)
+            y = round(point[1] * (bottom - top) / 1000)
+            return x, y
+        targets = (local(move.point), local(move.destination))
+        previous = None
+        fresh = None
+        for _ in range(2):
+            time.sleep(.16)
+            if hearthstone_foreground() != identity:
+                return "unavailable", None
+            fresh = self.frame(identity)
+            # Any phase transition/animation makes the old action ineligible for retry.
+            if significant_change(before, fresh):
+                return "changed", fresh
+            if any(action_target_changed(before, fresh, *point) for point in targets):
+                return "changed", fresh
+            if previous is not None and (significant_change(previous, fresh) or
+                    any(action_target_changed(previous, fresh, *point) for point in targets)):
+                return "changed", fresh
+            previous = fresh
+        return "unchanged", fresh
+
     def act(self, identity, frame, move):
         self.last_rejection = ""
+        if self.read_only:
+            self.last_rejection = "教练模式禁止输入"
+            return False
         from .live import BOB_SELL_TARGET, DRAG_KINDS, OWN_HAND_TARGET
         if getattr(move, "gameplay_kind", "") in DRAG_KINDS and move.action != "drag":
             self.last_rejection = "买卖或出牌必须为按住拖拽，拒绝点击替代"

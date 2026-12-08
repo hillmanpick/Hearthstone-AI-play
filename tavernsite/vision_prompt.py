@@ -1,4 +1,48 @@
 """Compact observation contract: keep executable candidates ahead of prose."""
+PHASE_INSTRUCTIONS = (
+    '仅识别当前阶段，返回完整JSON，不分析策略、不提供操作坐标。'
+    '格式：{"phase":"combat","action":"wait","recruit":{},"options":[]}。'
+    'phase=home/lobby/queue/choose/recruit/combat/result/unknown；'
+    '只有result可action=done并附placement/rating，其余action=wait。'
+    '招募recruit只读turn与seconds，未知null；不得复制旧计时。无options、无board、无牌面文字。'
+    '发现和英雄技能选择窗口属于recruit。只看这帧，动画无法确定则unknown。'
+)
+HAND_INSTRUCTIONS = (
+    "只复核本帧手牌和发现窗口，返回完整JSON，不作全局策略分析。坐标为整张截图千分比[x,y]。"
+    "phase=home/lobby/queue/choose/recruit/combat/result/unknown；action在招募时必须wait，结算done。"
+    "战斗/转场/遮挡不猜候选；其他非招募阶段wait。发现选牌属于recruit，不是选英雄choose。"
+    "recruit={turn,tier,gold,effective_health,seconds,board_count,hand_count,board,hand,pending_choice}。"
+    "只填当前看清的字段，未知null。board与hand按从左到右；看清牌名用名称或ID，"
+    "无名随从用{name:null,card_kind:minion,atk,hp,from_slot}。空场和空手牌用[]，不从旧记录复制。"
+    "有手牌时必须枚举当前可用的options，优先新买随从play、手中发现奖励spell、当前发现choice。"
+    "候选每项{kind,name,cost,point,destination,from_slot,card_kind,atk,hp,available}；"
+    "kind只准play/spell/magnetize/choice，当前免费费用0。"
+    "play从当前手牌中心按住拖到己方场上空位，满场不列普通play；磁力给真实机械目标。"
+    "spell从手牌拖到施放区域/明确目标；choice点发现选项，choice_type=discover；"
+    "未知效果或目标不猜。禁买卖、刷新、升本、结束回合及其他按钮；禁止旧手牌坐标。"
+    "不返回shop、敌方阵容、长牌面文字、tactics或多步计划。无可靠候选返回options=[]。"
+)
+FAST_INSTRUCTIONS = (
+    "只看本帧，立即返回完整JSON，不要解释、推理过程或长文本。坐标为整张图千分比[x,y]。"
+    "顶层必填phase和action；action=click/drag/hover/wait/done；招募action=wait并用options表达操作。"
+    "click/hover附point，drag附point和destination。选英雄点击必须choice=hero/confirm/free_option。"
+    "发现技能/奖励不是选英雄，属于recruit；给choice_type=discover,cost=0,available=true,name和point，"
+    "pending_choice=true，不要求随从攻血。可附tactics={first,reason,alternative,sequence}只选当前options下标。"
+    "严禁付费解锁、重掷英雄、投降退出、购物或账户操作。"
+    "phase=home/lobby/queue/choose/recruit/combat/result/unknown；未知或动画中wait。"
+    "home点酒馆，lobby只点单人酒馆战棋开始；queue等候；choose优先免费英雄/已选英雄确认；结算done。"
+    "recruit先返回所有可执行options，本地策略会评分，禁止长篇选牌分析。"
+    "recruit={turn,tier,gold,effective_health,seconds,board,hand,shop,board_count,hand_count,frozen,"
+    "hero_power:{name,text,cost,available,uses_remaining},activations_checked,pending_choice}。"
+    "从左到右；未知null，空数组[]；每张牌{name,card_kind,atk,hp,tier,races,from_slot}，效果文字仅在看清时附。"
+    "options每项{kind,name,cost,point,destination,from_slot,to_slot,target_name,choice_type,"
+    "card_kind,atk,hp,available}；列齐本帧可买、可出牌、技能、升本、刷新、冻结、发现、结束。"
+    "空场和可见shop随从不能漏列buy；有可出随从不能漏列play；坐标与费用必须按本帧读取。"
+    "buy拖到手牌底部[500,900]，play从手牌拖上场，sell拖鲍勃头像，按实机动作区分。"
+    "金币不结转；不保存普通金币。陌生机制不要编造，但不要因此漏掉可确认的基础买牌/上牌。"
+    "combat仅回传board={turn,opponent,my_tier,enemy_tier,before_attacks,my_board,enemy_board}。"
+    "最多给reason短句；options优先，禁止Markdown。"
+)
 INSTRUCTIONS = (
     "操作真实炉石单人酒馆战棋，只按当前截图。返回JSON，无Markdown。坐标为整图归一化千分比[x,y]。"
     "phase=home/lobby/queue/choose/recruit/combat/result/unknown；action=click/drag/hover/wait/done；"
@@ -24,16 +68,26 @@ INSTRUCTIONS = (
     "每回合都判断可用英雄技能：先保证关键随从已买并上场，再按剩余金币、商店目标和场上受益随从选择时机；"
     "金币不结转，有实际收益且不挤掉更高价值买牌/刷新时，结束回合前用掉。定向英雄技能必须给按钮point、"
     "目标destination和target_name；技能先点按钮，再点目标。不能只因为按钮亮着就乱用。"
-    "可见特殊字段才附hero、hero_power、trinkets、quests、rewards、gem_stats、activation_state；"
+    "每帧读清hero_power={name,text,cost,available,uses_remaining}，未知字段null；"
+    "不要因技能按钮太小而只列买牌。可见特殊字段才附hero、trinkets、quests、rewards、gem_stats、activation_state；"
     "使命进度mission_remaining、发动剩余activations_remaining、entity_id、keywords、golden仅已看清才填。"
     "不要大段复抄已提供的牌面文字，只在效果改变/首次读清时附text原文。"
     "可附tactics={first,reason,alternative,sequence}：first为本次options原始下标，reason<=20字，alternative<=15字，sequence<=3步。"
     "优先完成options，文字解释不得拖延本回合操作。比较当前战力、费用、核心配合、三连和下步金币。"
-    "上一次刚购买的随从若仍在手牌，必须优先列出该随从的play拖拽候选；场满时列出可安全替换的sell候选。"
+    "上一次刚购买的随从若仍在手牌且场上有空位，必须优先列出该随从的play拖拽候选；"
+    "场满时列出sell候选供本地比较替换收益，不能为了上新牌卖掉更强战力或关键配合。"
     "战斗开场未攻击时优先附board={turn,opponent,my_tier,enemy_tier,before_attacks:true,my_board,enemy_board}；"
     "只在已看清时附my_hero_powers/enemy_hero_powers（数组，元素{id,activated,data,data2,data3}）、"
     "available_races、my_counters/enemy_counters、my_trinkets/enemy_trinkets；未知省略，不猜成长计数。"
     "阵容元素{name,atk,hp,golden,keywords}，keywords只写看清的嘲讽/圣盾/复生/风怒/剧毒等；"
     "招募opponent为下个对手，enemy_board留空；不冒充知道隐藏信息。"
     "购买后必须重新观察新画面并重新读取手牌，再单独决定是否将新买随从拖上场；禁止沿用购买前推测的手牌坐标。"
+)
+COACH_INSTRUCTIONS = FAST_INSTRUCTIONS + (
+    "你是酒馆战棋实时教练，所有动作仅用于建议，人类负责操作。"
+    "phase与options必须按当前截图；英雄建议reason写完整英雄名称和简短原因。"
+    "招募请给tactics={first,reason,alternative,sequence}；first是options原始下标，"
+    "reason说明战力/经济/配合，alternative写另一可见选择及代价；sequence最多3步，"
+    "刷新或发现后的结果未知，必须写成条件而非猜测抽到的牌。"
+    "不保证最优；不编造未知机制，不使用历史牌面替代当前牌面。先提供本帧可执行候选。"
 )
